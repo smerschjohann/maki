@@ -152,6 +152,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
+| `model_in_prompt` | bool | `true` | - | Include the model identifier in the default system prompt environment and in switch updates. A custom system template that uses `{model}` always states it |
 | `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart |
 
 ### `provider`
