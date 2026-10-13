@@ -233,7 +233,14 @@ impl AgentLoop {
                     has_mcp,
                 )
                 .await;
-                host_prompt.context(vars, instructions, slots, &model, tools)
+                host_prompt.context(
+                    vars,
+                    instructions,
+                    slots,
+                    &model,
+                    tools,
+                    config.model_in_prompt,
+                )
             })
         });
         (context, prompt_slots)
