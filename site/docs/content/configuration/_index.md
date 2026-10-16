@@ -78,6 +78,7 @@ All fields are optional. A typo in a field name is an error at startup.
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
 | `transparent_background` | bool | `false` | - | Show your terminal's background instead of the theme's |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
+| `clipboard_command` | String | `none` | - | Command that receives the selection on stdin (e.g. `wl-copy`). When set it is the only way Maki copies, so failures are reported instead of falling back to the native clipboard or OSC 52 |
 
 ### `ui.theme`
 
