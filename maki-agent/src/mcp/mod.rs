@@ -44,7 +44,7 @@ use self::config::{
     ServerConfig, Transport, load_config, parse_server, transport_kind,
 };
 use self::error::McpError;
-use self::transport::{McpTransport, PromptMessage, PromptRole};
+use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
 use crate::McpPromptRef;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
@@ -734,7 +734,11 @@ impl McpHandle {
         })
     }
 
-    pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, McpError> {
+    pub async fn call_tool(
+        &self,
+        qualified_name: &str,
+        args: &Value,
+    ) -> Result<ToolReply, McpError> {
         let (raw_name, transport) = {
             let idx = self.index.load();
             let Some(t) = idx.tools.get(qualified_name) else {
@@ -1303,7 +1307,7 @@ pub mod test_support {
 
     use super::config::McpServerStatus;
     use super::error::McpError;
-    use super::transport::{BoxFuture, McpTransport, PromptMessage};
+    use super::transport::{BoxFuture, McpTransport, PromptMessage, ToolReply};
     use super::{
         McpHandle, McpManagerInner, McpSession, McpSnapshot, McpToolDef, SEPARATOR, ServerEntry,
         ToolIndex, publish,
@@ -1361,7 +1365,7 @@ pub mod test_support {
             &'a self,
             name: &'a str,
             _args: &'a Value,
-        ) -> BoxFuture<'a, Result<String, McpError>> {
+        ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
             Box::pin(async move { Err(McpError::UnknownTool { name: name.into() }) })
         }
         fn get_prompt<'a>(
@@ -1476,7 +1480,9 @@ pub fn kill_process_groups(_pids: &[u32]) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport};
+    use config::{
+        DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig, RawStdioFields, RawTransport,
+    };
     use maki_providers::Role;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1486,7 +1492,6 @@ mod tests {
     use tokio::sync::{Mutex as AsyncMutex, Notify};
     use toml_edit::DocumentMut;
 
-    const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     const MISSING_PROGRAM: &str = "/nonexistent/definitely-not-here";
     const MISSING_CA_FILE: &str = "/nonexistent/ca.pem";
     const MCP_TOML: &str = "mcp.toml";
@@ -1497,6 +1502,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
@@ -1552,11 +1558,11 @@ mod tests {
             &'a self,
             _name: &'a str,
             _args: &'a Value,
-        ) -> transport::BoxFuture<'a, Result<String, McpError>> {
+        ) -> transport::BoxFuture<'a, Result<ToolReply, McpError>> {
             Box::pin(async move {
                 self.call_entered.notify_one();
                 let _g = self.call_gate.lock().await;
-                Ok("ok".into())
+                Ok(ToolReply::default())
             })
         }
         fn get_prompt<'a>(
@@ -1595,6 +1601,7 @@ mod tests {
         ServerConfig {
             name: name.into(),
             timeout: Duration::from_secs(1),
+            startup_timeout: Duration::from_secs(1),
             always_load: false,
             transport: Transport::Stdio {
                 program: MISSING_PROGRAM.into(),
@@ -2257,7 +2264,7 @@ mod tests {
     }
 
     /// `sleep` spawns fine and never answers `initialize`, so its connect only
-    /// ends on the request timeout, far past the shutdown one. Shutdown has to
+    /// ends on the startup timeout, far past the shutdown one. Shutdown has to
     /// preempt it, or quitting during startup hangs.
     #[cfg(unix)]
     #[tokio::test]

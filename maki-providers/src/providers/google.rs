@@ -177,11 +177,6 @@ impl Google {
         self.auth.lock().unwrap().finish(builder)
     }
 
-    fn api_key(&self) -> String {
-        let auth = self.auth.lock().unwrap();
-        auth.header(API_KEY_HEADER).unwrap_or_default().to_owned()
-    }
-
     fn stream_url(&self, model_id: &str) -> String {
         let base = self.base_url();
         let encoded = super::urlenc(model_id);
@@ -190,8 +185,7 @@ impl Google {
 
     fn models_url(&self) -> String {
         let base = self.base_url();
-        let key = self.api_key();
-        format!("{base}/models?key={key}&pageSize=1000")
+        format!("{base}/models?pageSize=1000")
     }
 
     fn build_body(
@@ -371,6 +365,7 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                     name,
                     input,
                     thought_signature,
+                    ..
                 } => {
                     let mut part = json!({
                         "functionCall": {
@@ -646,6 +641,7 @@ async fn parse_sse(
                         name: func_call.name,
                         input,
                         thought_signature,
+                        input_error: None,
                     });
                     stop_reason = Some(StopReason::ToolUse);
                 } else if let Some(text) = part.text {
@@ -671,7 +667,8 @@ async fn parse_sse(
 mod tests {
     use super::*;
     use crate::error::ErrorProjection;
-    use crate::model::{ModelPricing, ModelTier};
+    use crate::model::{FactSources, ModelPricing, ModelTier};
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::sse_body;
     use std::sync::Arc;
     use test_case::test_case;
@@ -714,6 +711,7 @@ mod tests {
             discovered_free: false,
             max_output_tokens: Some(8192),
             turn_output_tokens: None,
+            sources: FactSources::default(),
             context_window: 1_048_576,
             thinking_fields: None,
         }
@@ -725,6 +723,12 @@ mod tests {
             .with_fallback_base_url(Some(MALFORMED_BASE_URL.into()));
         let error = google.list_models().await.unwrap_err();
         assert_eq!(error.projection(), ErrorProjection::Config);
+    }
+
+    #[test]
+    fn models_url_keeps_api_key_out_of_query() {
+        let google = Google::with_auth(test_auth(), test_timeouts());
+        assert!(!google.models_url().contains(GEMINI_API_KEY));
     }
 
     #[test_case(json!({"type": "object", "properties": {}}) ; "empty_properties")]
@@ -773,6 +777,22 @@ mod tests {
                 "parametersJsonSchema": input_schema,
             })
         );
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test]
+    fn request_body_wire_format() {
+        let body = Google::with_auth(test_auth(), test_timeouts()).build_body(
+            &test_model(),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            ThinkingConfig::Off,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 
     #[test]
@@ -978,6 +998,7 @@ mod tests {
                 name: "read_file".into(),
                 input: json!({"path": "/tmp/a"}),
                 thought_signature: Some(SIG.into()),
+                input_error: None,
             }],
             ..Default::default()
         }];

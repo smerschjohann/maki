@@ -547,6 +547,9 @@ impl<'h> Agent<'h> {
             if self.turns_exhausted() {
                 return Ok(DoneReason::MaxTurns);
             }
+            if self.ledger.exhausted() {
+                return Ok(DoneReason::MaxBudget);
+            }
             self.follow_served_window().await?;
             self.try_auto_compact().await?;
             match self.turn().await? {
@@ -1063,6 +1066,7 @@ impl<'h> Agent<'h> {
                 message: response.message.clone(),
                 usage: response.usage,
                 model: self.model.id.clone(),
+                provider: Arc::clone(&self.model.provider),
                 cost,
                 subsidised_list_cost: self
                     .model
@@ -1141,6 +1145,7 @@ impl<'h> Agent<'h> {
             session_id: self.session_id.clone(),
             background_for: self.background_for.clone(),
             task_id: self.task_id.clone(),
+            context_size: self.gauge.size(),
             tool_use_id: None,
             user_response_rx: self.user_response_rx.clone(),
             reauth: self.reauth,
@@ -2611,6 +2616,34 @@ mod tests {
         let (turns, reason) = run_agent(provider, max_turns).await;
         assert_eq!(turns, expected_turns);
         assert_eq!(reason, expected_reason);
+    }
+
+    /// `--max-budget-usd`: the turn that crosses the cap finishes, and the
+    /// continuation it would have earned never reaches the provider.
+    #[tokio::test]
+    async fn spent_budget_stops_before_the_next_request() {
+        let mut first = text_response(StopReason::MaxTokens);
+        first.usage = TokenUsage {
+            input: 1_000,
+            output: 400,
+            ..Default::default()
+        };
+        let provider = MockProvider::new(vec![first, text_response(StopReason::EndTurn)]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.ledger = Arc::new(RunLedger::capped(0.000_001));
+        let _ = agent.run(default_input()).await;
+        drop(agent);
+
+        let done = drain_events(&mut event_rx)
+            .into_iter()
+            .find_map(|e| match e.event {
+                AgentEvent::Done {
+                    num_turns, reason, ..
+                } => Some((num_turns, reason)),
+                _ => None,
+            });
+        assert_eq!(done, Some((1, DoneReason::MaxBudget)));
     }
 
     #[test_case(Some(true),  true,  true  ; "after_tool_use_turn")]
@@ -4704,6 +4737,17 @@ mod tests {
             .expect("valid session id");
         agent.session_id = Some(session.clone());
         assert_eq!(agent.tool_context(Arc::default()).session_id, Some(session));
+    }
+
+    /// The dispatch hands the run's own gauge to the tool ctx, so a tool
+    /// reports its agent's room: a subagent never reads the parent's.
+    #[test]
+    fn tool_context_carries_the_gauge() {
+        const USED: u32 = 12_345;
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.gauge.record(USED);
+        assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 
     fn answer_only(
