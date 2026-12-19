@@ -19,8 +19,8 @@ use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
-use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
-use maki_lua::{MoveOutcome, PluginHost};
+use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
+use maki_lua::{MoveOutcome, PluginError, PluginHost};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -30,8 +30,8 @@ use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
-const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -46,6 +46,12 @@ const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
+const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
+const RESUME_FIELDS: &str =
+    "A resumed task only accepts resume, prompt, background and description.";
+const RESUME_PROMPT: &str = "Report the result you already found.";
+const PEEK_RESULT: &str = "peeked";
+const NO_CHECKPOINT: &str = "No failed task to resume";
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
@@ -60,6 +66,10 @@ const PARTIAL_TEXT: &str = "half a transcript";
 const CANCELLED_ERR: &str = "cancelled";
 const SESSION_OPEN_ERR: &str = "session admission failed";
 const ASSIGNED_TIER: &str = "weak";
+const DEFAULT_TIER: &str = "medium";
+const UNKNOWN_TIER: &str = "mediums";
+const INVALID_DEFAULT_TIER: &str =
+    r#"plugins.task.default_tier: invalid model tier "mediums" (expected: strong, medium, weak)"#;
 /// Mirrors the task plugin's `ASSIGNED_MODEL_CONTEXT` for the stub's model.
 const ASSIGNED_MODEL_CONTEXT: &str = "model `test/model`, assigned to the weak tier: ";
 /// Mirrors the task plugin's `max_concurrent` default.
@@ -68,7 +78,7 @@ const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
 const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
 const MOVED_RECEIPT: &str = "Subagent parked";
-const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
+const WAITING_FOR_SLOT: &str = "○ waiting for a free subagent slot";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
 const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
 const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
@@ -355,6 +365,12 @@ fn load_background_host() -> (Arc<ToolRegistry>, PluginHost) {
 fn load_task_host_with_opts(
     opts: serde_json::Map<String, serde_json::Value>,
 ) -> (Arc<ToolRegistry>, PluginHost) {
+    try_load_task_host_with_opts(opts).unwrap()
+}
+
+fn try_load_task_host_with_opts(
+    opts: serde_json::Map<String, serde_json::Value>,
+) -> Result<(Arc<ToolRegistry>, PluginHost), PluginError> {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
@@ -367,27 +383,16 @@ fn load_task_host_with_opts(
         .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
         .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
-    let source = format!(
-        r#"{prelude}
-local builtin_require = require
-local runner
-local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
-  end
-  return builtin_require(name)
-end
-{TASK_PLUGIN_SRC}
-"#
-    );
-    host.load_source_with_opts("task_policy", &source, opts)
-        .unwrap();
-    (reg, host)
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        &format!("{prelude}\n{TASK_PLUGIN_SRC}"),
+        BundledLoad {
+            opts,
+            ..BundledLoad::default()
+        },
+    )?;
+    Ok((reg, host))
 }
 
 fn exec_tool(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
@@ -485,6 +490,40 @@ fn model_spec_forwards_full_spec_to_resolve_model() {
     );
 }
 
+#[test_case::test_case(None, DEFAULT_TIER ; "fills_in_for_an_omitted_tier")]
+#[test_case::test_case(Some(ASSIGNED_TIER), ASSIGNED_TIER ; "yields_to_the_tier_the_task_names")]
+fn default_tier_option(model_tier: Option<&str>, expected: &str) {
+    let mut opts = serde_json::Map::new();
+    opts.insert("default_tier".into(), json!(DEFAULT_TIER));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
+    let description = entry.tool.schema()["properties"]["model_tier"]["description"].clone();
+    assert!(
+        description
+            .as_str()
+            .is_some_and(|d| d.contains(&format!("omit to use the \"{DEFAULT_TIER}\" tier"))),
+        "got: {description}"
+    );
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    if let Some(tier) = model_tier {
+        input["model_tier"] = json!(tier);
+    }
+
+    exec_tool(&reg, TASK_TOOL, input).expect("task failed");
+    assert_eq!(probe(&reg)["resolve_opts"]["tier"], json!(expected));
+}
+
+#[test]
+fn unknown_default_tier_fails_the_plugin_load() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("default_tier".into(), json!(UNKNOWN_TIER));
+    let err = try_load_task_host_with_opts(opts)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(INVALID_DEFAULT_TIER), "got: {err}");
+}
+
 #[test]
 fn model_spec_ignored_when_allow_model_off() {
     let (reg, _host) = load_task_host();
@@ -541,6 +580,15 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     let snap = probe(&reg);
     assert_eq!(snap["sessions"], json!(0));
     assert_eq!(snap["prompt_count"], json!(0));
+}
+
+#[test_case::test_case(json!({"description": SCENARIO_PLAIN}) ; "missing_prompt")]
+#[test_case::test_case(json!({"prompt": TASK_PROMPT}) ; "missing_description")]
+fn new_task_requires_input(input: Value) {
+    let (reg, _host) = load_task_host();
+    let entry = reg.get(TASK_TOOL).expect("task tool not registered");
+    assert!(entry.tool.parse(&input).is_err());
+    assert_eq!(probe(&reg)["sessions"], json!(0));
 }
 
 fn typeless_answer_schema() -> Value {
@@ -901,9 +949,10 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
 /// The card only paints on a real prompt, so these tests run the real session
 /// API and stub only the model. A subagent dispatches through the process-wide
 /// registry, so its tool has to live there.
-const LIVE_TASK_PLUGIN: &str = "task_policy_live";
 const PEEK_PLUGIN: &str = "task_policy_peek";
 const PEEK_TOOL: &str = "peek";
+/// Mirrors the chat's tool row prefix, which a card row repeats before the header.
+const PEEK_ROW_PREFIX: &str = "peek> ";
 const PEEK_PREFIX: &str = "looked at ";
 const PEEK_TARGET: &str = "the frame";
 const DRAWN_HEAD: &str = "looked at the frame";
@@ -930,13 +979,14 @@ maki.api.register_tool({
     return buf
   end,
   handler = function()
-    return "peeked"
+    return "@PEEK_RESULT@"
   end,
 })
 "#;
 
 fn peek_src() -> String {
     PEEK_SRC
+        .replace("@PEEK_RESULT@", PEEK_RESULT)
         .replace("@PEEK_PREFIX@", PEEK_PREFIX)
         .replace("@DRAWN_SPAN_STYLE@", DRAWN_SPAN_STYLE)
         .replace("@DRAWN_STYLE@", DRAWN_STYLE)
@@ -947,19 +997,6 @@ fn peek_src() -> String {
 fn live_task_source() -> String {
     format!(
         r#"
-local builtin_require = require
-local runner
-local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
-  end
-  return builtin_require(name)
-end
 maki.agent.resolve_model = function() return {{}} end
 {TASK_PLUGIN_SRC}
 "#
@@ -969,8 +1006,13 @@ maki.agent.resolve_model = function() return {{}} end
 fn load_live_host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::clone(ToolRegistry::global_arc());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(LIVE_TASK_PLUGIN, &live_task_source())
-        .unwrap();
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        &live_task_source(),
+        BundledLoad::default(),
+    )
+    .unwrap();
     host.load_source(PEEK_PLUGIN, &peek_src()).unwrap();
     (reg, host)
 }
@@ -1026,21 +1068,13 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
     parked.wait_started();
     parked.release.send(()).unwrap();
 
-    let call_line = format!("{TOOL_MARK}{DRAWN_HEAD}");
-    let frame = poll_until("the subagent's call never reached the card", || {
-        let lines = card_lines(&card);
-        lines
-            .iter()
-            .any(|(text, _)| text.starts_with(&call_line))
-            .then_some(lines)
+    let call_row = format!("{PEEK_ROW_PREFIX}{DRAWN_HEAD}");
+    let (_, styles) = poll_until("the subagent's call never reached the card", || {
+        card_lines(&card)
+            .into_iter()
+            .find(|(text, _)| text.contains(&call_row))
     });
-    let (status, _) = &frame[0];
-    assert!(
-        status.starts_with(RUNNING) && status.contains(ONE_TOOL),
-        "{status}"
-    );
-    let (_, styles) = &frame[1];
-    assert_eq!(&styles[1..3], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
+    assert_eq!(&styles[2..4], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
 
     parked.wait_started();
     parked.release.send(()).unwrap();
@@ -1053,6 +1087,8 @@ enum Turn {
     Call(ContentBlock),
     Answer(&'static str),
     Fault(&'static str),
+    RateLimit,
+    Resume(&'static str),
 }
 
 struct Scripted(Mutex<Vec<Turn>>);
@@ -1061,7 +1097,7 @@ impl Provider for Scripted {
     fn stream_message<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a [Message],
+        messages: &'a [Message],
         _: &'a str,
         _: &'a Value,
         _: &'a UnboundedSender<ProviderEvent>,
@@ -1076,6 +1112,26 @@ impl Provider for Scripted {
                     vec![ContentBlock::Text { text: text.into() }],
                     StopReason::EndTurn,
                 ),
+                Turn::RateLimit => return Err(AgentError::api(429, FAULT_MSG)),
+                Turn::Resume(prompt) => {
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|m| m.first_text_content() == Some(TASK_PROMPT))
+                    );
+                    let result = ContentBlock::tool_result(SUB_CALL_ID, PEEK_RESULT, false);
+                    assert!(messages.iter().any(|m| m.content.contains(&result)));
+                    assert_eq!(
+                        messages.last().and_then(Message::first_text_content),
+                        Some(prompt)
+                    );
+                    (
+                        vec![ContentBlock::Text {
+                            text: LIVE_ANSWER.into(),
+                        }],
+                        StopReason::EndTurn,
+                    )
+                }
                 Turn::Fault(why) => {
                     return Err(AgentError::Tool {
                         tool: FAULT_TOOL.into(),
@@ -1101,16 +1157,75 @@ impl Provider for Scripted {
     }
 }
 
+#[test_case::test_case(false, None ; "foreground_with_id_only")]
+#[test_case::test_case(true, Some(RESUME_PROMPT) ; "background_with_new_instructions")]
+fn rate_limited_task_resumes_after_its_completed_tool_call(
+    background: bool,
+    prompt: Option<&'static str>,
+) {
+    let (reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let script = Arc::new(Scripted(Mutex::new(vec![
+        Turn::Call(peek_call()),
+        Turn::RateLimit,
+        Turn::Resume(prompt.unwrap_or(CONTINUE_PROMPT)),
+    ])));
+    let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    first.timeouts.retry.max_retries = 0;
+    first.provider = script.clone();
+    let mut input = task_input(LIVE_NAME, None);
+    input["background"] = json!(background);
+    let mut finish = |done: ToolDoneEvent| {
+        if !background {
+            return done;
+        }
+        assert!(done.backgrounded);
+        loop {
+            let result = next_task_done(&mut ui);
+            if result.id == done.id {
+                return result;
+            }
+        }
+    };
+    let done = finish(exec(&reg, TASK_TOOL, input, &first));
+    let (failure, failed) = done_text(&done);
+    assert!(
+        failed && failure.contains("429") && failure.contains(FIRST_CALL_ID),
+        "{failure}"
+    );
+
+    let mut resume =
+        json!({"resume": FIRST_CALL_ID, "description": "resume task", "prompt": CONTINUE_PROMPT});
+    if let Some(prompt) = prompt {
+        resume["prompt"] = json!(prompt);
+    }
+    if background {
+        resume["background"] = json!(true);
+    }
+    let other = Chat::live();
+    let (foreign, _events) = call_ctx(&reg, other.id, &run, SECOND_CALL_ID);
+    let refused = exec(&reg, TASK_TOOL, resume.clone(), &foreign);
+    assert!(refused.is_error && refused.output.as_text().contains(NO_CHECKPOINT));
+    let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    second.provider = script;
+    let mut invalid = resume.clone();
+    invalid["subagent_type"] = json!("general");
+    let refused = exec(&reg, TASK_TOOL, invalid, &second);
+    assert!(refused.is_error && refused.output.as_text().contains(RESUME_FIELDS));
+    let done = finish(exec(&reg, TASK_TOOL, resume.clone(), &second));
+    assert_eq!(reply_text(done), LIVE_ANSWER);
+    let reused = exec(&reg, TASK_TOOL, resume, &second);
+    assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
+}
+
 /// The host writes a failed call's error under its row, so a failed task must
 /// hand over no body, or the row would show the error twice.
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], None, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], Some(FAILED), None ; "a_fault_keeps_the_card")]
-#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], None, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
-fn a_finished_task_shows_its_verdict_once(
-    turns: Vec<Turn>,
-    status: Option<&str>,
-    body: Option<&str>,
-) {
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], false, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, None ; "a_fault_keeps_the_card")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
+fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, body: Option<&str>) {
     let (reg, _host) = load_live_host();
     let chat = Chat::live();
     let (_run, run) = CancelToken::new();
@@ -1135,6 +1250,10 @@ fn a_finished_task_shows_its_verdict_once(
     }
 
     let shown = card_lines(&card);
-    let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
-    assert_eq!(shown_status, status, "{shown:?}");
+    let kept_call = card_kept.then(|| format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"));
+    assert_eq!(
+        shown.first().map(|(line, _)| line.clone()),
+        kept_call,
+        "{shown:?}"
+    );
 }

@@ -13,6 +13,7 @@ use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
 use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
@@ -38,12 +39,15 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
-    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
+    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{Effect, PermissionRule, PermissionsConfig, PluginsConfig, ToolKey, UiConfig};
+use maki_config::{
+    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
@@ -157,6 +161,8 @@ const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the c
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
 /// Stands in for a size the provider measured, baseline included.
 const MEASURED_CONTEXT: u32 = 100_000;
+/// A session cap that must not ride into the next session.
+const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const DOCUMENT_TEXT: &str = "moved in from another maki";
@@ -200,7 +206,7 @@ fn build_app_with_lua(
     build_app_with_session(dir, writer, lua_commands, tab, test_permissions(false))
 }
 
-fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
+pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
     Arc::new(PermissionManager::new(
         PermissionsConfig {
             yolo,
@@ -1132,7 +1138,8 @@ fn ctrl_c_closes_palette() {
 }
 
 /// Plugins that only watch read the prompt here, instead of wrapping
-/// `agent.user_message` just to see it go by.
+/// `agent.user_message` just to see it go by. It fires when the agent says
+/// the run started, so a turn queued behind another starts after it.
 #[test]
 fn turn_start_carries_what_the_user_typed() {
     const TYPED: &str = "fix the parser";
@@ -1140,6 +1147,16 @@ fn turn_start_carries_what_the_user_typed() {
     let probe = probe_events(&mut app);
 
     app.start_from_queue(&queued_msg(TYPED));
+    let run_id = app.run_id;
+    app.update(agent_msg_with_run_id(
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                input: run_id,
+                text: TYPED.into(),
+            },
+        },
+        run_id,
+    ));
 
     let (event, data) = probe.try_recv_autocmd().expect("TurnStart fired");
     assert_eq!(event, "TurnStart");
@@ -1212,6 +1229,7 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan("plan.md");
     app.state.context_size = MEASURED_CONTEXT;
+    app.state.context_window = Some(CAPPED_CONTEXT);
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
     app.permissions.load_session_rules(vec![session_rule()]);
@@ -2220,7 +2238,7 @@ fn sub_turn_complete() -> Msg {
 /// Built with the header's own formatter: these tests pin which tool gets the
 /// usage, not how it is spelled (maki-providers covers the spelling).
 fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
+    SUB_TOKENS.format_total_cost(SUB_COST)
 }
 
 /// Each turn bills at the rates of the model that ran it, subagent tiers
@@ -2329,24 +2347,16 @@ fn status_bar_sigma_draws_the_session_cost() {
 }
 
 #[test]
-fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+fn subagent_turn_complete_updates_matching_parent_header_with_running_cost() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(agent_msg(tool_start("task2", "task")));
 
     app.update(sub_turn_complete());
-    // The second turn's tokens differ, so a sum or a stale first turn would fail.
-    let last = TokenUsage {
-        input: 42,
-        ..SUB_TOKENS
-    };
-    app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
-        TASK_ID,
-        Some(SUBAGENT_NAME),
-    ));
+    app.update(sub_turn_complete());
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    // A stale first turn would show a single turn's cost.
+    let expected = SUB_TOKENS.format_total_cost(SUB_COST.map(|cost| cost * 2.0));
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -4850,6 +4860,7 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     let opts = RequestOptions {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
+        ..Default::default()
     };
     let mut info = subagent_info(TASK_ID, "research");
     info.opts = Some(opts);
@@ -4863,9 +4874,16 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-#[test]
-fn resolve_or_create_chat_sets_model_id_and_annotation() {
+/// The tab always knows its model, the row names it only when it is news.
+#[test_case(false ; "other_model_is_annotated")]
+#[test_case(true  ; "parent_model_is_not_annotated")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(runs_parent_model: bool) {
     let mut app = test_app();
+    let model = if runs_parent_model {
+        app.state.model.spec()
+    } else {
+        SONNET_SPEC.to_owned()
+    };
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -4883,14 +4901,13 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        &model,
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
+    let expected = (!runs_parent_model).then_some(model.as_str());
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 
 #[test]
@@ -5705,6 +5722,7 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
         context_window: 0,
         summary: String::new(),
         duration_ms: 0,
+        plugin: None,
     }));
     app.checkpoint();
 
@@ -8095,6 +8113,139 @@ fn open_mcp(app: &mut App) {
     app.execute_command(cmd("/mcp"), 0);
 }
 
+fn open_permissions(app: &mut App) {
+    app.permissions.load_session_rules(vec![session_rule()]);
+    app.execute_command(cmd("/permissions"), 0);
+}
+
+/// An empty scope list is a reason to open the picker, not to flash past it.
+#[test]
+fn permissions_opens_even_without_any_rule() {
+    let mut app = test_app();
+
+    app.execute_command(cmd("/permissions"), 0);
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permissions);
+}
+
+#[test]
+fn deleting_a_session_rule_persists_without_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+    let rule = session_rule();
+    app.permissions.load_session_rules(vec![rule.clone()]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        rule,
+        RuleLayer::Session,
+    )));
+
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+    let loaded = AppSession::load(id, &dir).unwrap();
+    assert!(loaded.meta.session_rules.is_empty());
+}
+
+/// An "always" answer saves the rule in the file *and* for the session, and a
+/// reload hands the session over with its rules, so a viewer that removed only
+/// the file entry would leave the rule in force. Other tabs carry their own
+/// copy, which the event loop drops from them on the way to the reload.
+fn saved_rule_leaves_nothing_behind(
+    file: &str,
+    from_file: PermissionRule,
+    from_answer: PermissionRule,
+    needle: &str,
+) {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join(PERMISSIONS_TOML), file).unwrap();
+    let mut app = test_app();
+    app.permissions.load_session_rules(vec![from_answer]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        from_file.clone(),
+        RuleLayer::Global,
+    )));
+
+    assert_eq!(
+        app.saved_rule_removals,
+        vec![from_file],
+        "the event loop never hears that the rule was removed"
+    );
+
+    assert!(
+        app.permissions.session_rules_snapshot().is_empty(),
+        "the reload would have brought the session copy back"
+    );
+    assert!(
+        !std::fs::read_to_string(config.join(PERMISSIONS_TOML))
+            .unwrap()
+            .contains(needle)
+    );
+}
+
+fn saved_tool_rule(tool: &str, scope: Option<&str>, effect: Effect) -> PermissionRule {
+    PermissionRule {
+        tool: ToolKey::parse(tool).unwrap(),
+        scope: scope.map(str::to_string),
+        effect,
+    }
+}
+
+#[test]
+fn removing_a_saved_rule_drops_its_session_copy() {
+    let rule = saved_tool_rule("bash", Some("git *"), Effect::Allow);
+    saved_rule_leaves_nothing_behind("[bash]\nallow = [\"git *\"]\n", rule.clone(), rule, "git *");
+}
+
+/// The session copy of an MCP answer carries the `*` scope, while the rule read
+/// back from the file carries none.
+#[test]
+fn removing_a_saved_mcp_rule_drops_its_wildcard_session_copy() {
+    saved_rule_leaves_nothing_behind(
+        "[mcp.deepwiki]\ndeny = [\"search\"]\n",
+        saved_tool_rule("deepwiki.search", None, Effect::Deny),
+        saved_tool_rule("deepwiki.search", Some("*"), Effect::Deny),
+        "search",
+    );
+}
+
+/// A background task must not be named twice in the confirm line, once as a
+/// task and once as a run the reload interrupts.
+#[test]
+fn a_background_task_alone_is_not_also_a_running_turn() {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join(PERMISSIONS_TOML),
+        "[bash]\nallow = [\"git *\"]\n",
+    )
+    .unwrap();
+    let mut app = streaming_app();
+    start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
+    app.chats[1].plugin = Some(Arc::from(MONITOR_PLUGIN));
+    app.status = Status::Idle;
+    assert!(!app.runs_turn());
+    assert_eq!(app.background_everywhere(), 1);
+
+    app.execute_command(cmd("/permissions"), 0);
+    for _ in 0..2 {
+        app.permissions_picker
+            .handle_key(KeyEvent::from(KeyCode::Down));
+    }
+    app.permissions_picker.handle_key(kb::DELETE.to_key_event());
+
+    let alert = app.permissions_picker.alert_text().unwrap();
+    assert!(alert.contains("1 background task"), "{alert}");
+    assert!(!alert.contains("current run"), "the chat is idle: {alert}");
+}
+
 /// A paste lands in the field the keys reach, and in nothing under it.
 #[test_case(open_search as fn(&mut App)         ; "search")]
 #[test_case(open_painted_file_picker            ; "file_picker")]
@@ -10204,6 +10355,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": false,
             "supports_thinking": false,
             "supports_fast": false,
+            "context_window": 128_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 
@@ -10221,6 +10374,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": true,
             "supports_thinking": true,
             "supports_fast": true,
+            "context_window": 200_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 }
@@ -11505,6 +11660,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 thinking: "ignored".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             },
             ContentBlock::Text { text: long },
         ],
@@ -13175,6 +13331,7 @@ const SUBAGENT_PROMPT: &str = "find the auth middleware";
 const MOVED_OPTS: RequestOptions = RequestOptions {
     thinking: ThinkingConfig::Effort(Effort::High),
     fast: true,
+    display: ThinkingDisplay::Summarized,
 };
 
 fn speak_after_the_move(app: &mut App, info: SubagentInfo) {
@@ -13752,6 +13909,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::ModelPicker => open_model_picker(app),
         KeyboardOwner::LoginPicker => open_login_provider_list(app),
         KeyboardOwner::McpPicker => open_mcp(app),
+        KeyboardOwner::Permissions => open_permissions(app),
         KeyboardOwner::Chat => {}
     }
 }
@@ -13773,6 +13931,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::ModelPicker ; "model_picker")]
 #[test_case(KeyboardOwner::LoginPicker ; "login_picker")]
 #[test_case(KeyboardOwner::McpPicker ; "mcp_picker")]
+#[test_case(KeyboardOwner::Permissions ; "permissions")]
 #[test_case(KeyboardOwner::Chat ; "chat")]
 fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     let mut app = test_app();

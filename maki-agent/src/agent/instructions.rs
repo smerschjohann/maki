@@ -215,27 +215,7 @@ fn collect_instruction_files(
 }
 
 pub fn load_instruction_text(cwd: &str, config: &InstructionsConfig) -> String {
-    load_instruction_text_with_global_dir(
-        cwd,
-        maki_storage::paths::config_dir().ok().as_deref(),
-        config,
-    )
-}
-
-pub(crate) fn load_instruction_text_with_global_dir(
-    cwd: &str,
-    global_dir: Option<&Path>,
-    config: &InstructionsConfig,
-) -> String {
-    let loaded = LoadedInstructions::new();
-    let names = resolve_instruction_files(config, Path::new(cwd));
-    let files = collect_instruction_files(cwd, global_dir, &loaded, &names);
-
-    let mut text = String::new();
-    for (label, content) in files {
-        text.push_str(&format!("\n\n{label}:\n{content}"));
-    }
-    text
+    load_instructions(cwd, config).text
 }
 
 pub fn load_instructions(cwd: &str, config: &InstructionsConfig) -> Instructions {
@@ -311,6 +291,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::testing::default_model;
 
     #[test]
     fn after_instructions_slot_lands_after_instructions() {
@@ -330,7 +311,7 @@ mod tests {
             &vars,
             &format!("\n{INSTR}"),
             &slots,
-            &Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap(),
+            &default_model(),
             true,
         );
         assert!(prompt.find(INSTR).unwrap() < prompt.find(EXTRA).unwrap());
