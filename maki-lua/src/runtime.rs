@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
@@ -65,11 +66,12 @@ use crate::api::plan::{
     install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
 };
 use crate::api::slot::{
-    ChainObserver, LayerCost, LayeredTools, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
+    ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
-    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
+    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
+    normalize_header, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
@@ -85,11 +87,14 @@ use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
 use crate::api::{Owner, create_maki_global};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind, MovedEnd};
+use crate::compact::{CompactRun, CompactState, run_compact};
 use crate::docs_render;
 use crate::error::PluginError;
+use crate::hook::AGENT_SLOT_COST;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
-use crate::loader::{EventHandle, bundled_source};
+use crate::language::{self, PackProvider, Provider};
+use crate::loader::{BundledPlugin, EventHandle, bundled_plugin, lib_plugin};
 use crate::pack::Interaction;
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
@@ -224,8 +229,9 @@ const CAP_REACHED_MSG: &str = "background tasks already running";
 const HOOK_SILENT_MSG: &str = "on_background hook did not answer within";
 const MOVE_FAILED_MSG: &str = "could not move";
 const MOVE_DECLINED_MSG: &str = "declined to move";
-const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or sleep for it: \
-     continue other work or end your turn. Stop it with task_stop if no longer needed.";
+const RECEIPT_TAIL: &str = "Its result arrives as a message in a later turn, so ending your \
+     turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. \
+     Stop it with task_stop if no longer needed.";
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
@@ -335,6 +341,9 @@ pub struct LoadContext {
     /// [`PluginHost::load_builtins`] leaves this at the answer that grants
     /// nothing.
     pub authority: DeclAuthority,
+    /// Bundled plugins whose modules this load may `require` besides its
+    /// own and `lib`. Only specs set it, to share a plugin's test helpers.
+    pub(crate) also_requires: Vec<&'static BundledPlugin>,
 }
 
 impl LoadContext {
@@ -349,6 +358,7 @@ impl LoadContext {
             revision_guard: None,
             package: false,
             authority: DeclAuthority::ThirdParty,
+            also_requires: Vec::new(),
         }
     }
 
@@ -357,13 +367,8 @@ impl LoadContext {
     /// any slug maki does not ship without a separate grant.
     pub fn config(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
-            plugin_dir,
-            permissions,
-            granted_providers: Arc::from(Vec::new()),
-            opts: PluginOpts::default(),
-            revision_guard: None,
-            package: false,
             authority: DeclAuthority::Config,
+            ..Self::plain(plugin_dir, permissions)
         }
     }
 }
@@ -547,6 +552,12 @@ pub enum Request {
         run: PromptRun,
         reply: oneshot::Sender<Option<LayerAnswer>>,
     },
+    /// The `agent.compact` chain, sent only when it has layers. Holds no
+    /// drain slot, so a reload never waits out a summary.
+    RunCompact {
+        run: CompactRun,
+        reply: oneshot::Sender<Option<CompactAnswer>>,
+    },
     ClearPlugin {
         plugin: Arc<str>,
         reply: SyncSender<()>,
@@ -601,6 +612,8 @@ pub enum Request {
         message: Option<Message>,
     },
     EndSession(EndSession),
+    /// Answered once every hook fired before it has been dispatched.
+    FlushHostHooks(oneshot::Sender<()>),
     ClickTool {
         tool_use_id: String,
         /// 1-based line in the tool's live buffer; 0 means the click landed
@@ -643,9 +656,10 @@ enum HostHook {
     Autocmd {
         event: String,
         data: Value,
-        message: Option<Message>,
+        message: Option<Box<Message>>,
     },
     EndSession(EndSession),
+    Flush(oneshot::Sender<()>),
 }
 
 /// Reap session-owned jobs and fire `SessionEnd`.
@@ -891,7 +905,7 @@ impl TaskCell {
             call: None,
             background_hook: None,
             deadline_changed: watch::Sender::new(()),
-            bufs: BufferStore::new(),
+            bufs: BufferStore::default(),
             live,
             root_buf: None,
             live_sink: None,
@@ -1610,16 +1624,21 @@ struct BundledModules {
 }
 
 impl BundledModules {
-    fn bytecode(&self, rel_path: &str) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
+    fn bytecode(
+        &self,
+        plugin: &'static BundledPlugin,
+        rel_path: &str,
+    ) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
+        let key = format!("{}/{rel_path}", plugin.name);
         let mut cache = self.bytecode.lock().expect("bytecode cache");
-        if let Some(cached) = cache.get(rel_path) {
+        if let Some(cached) = cache.get(&key) {
             return Ok(Some(Arc::clone(cached)));
         }
-        let Some(source) = bundled_source(rel_path) else {
+        let Some(source) = plugin.source(rel_path) else {
             return Ok(None);
         };
         let compiled = Arc::new(self.compiler.compile(source)?);
-        cache.insert(rel_path.to_owned(), Arc::clone(&compiled));
+        cache.insert(key, Arc::clone(&compiled));
         Ok(Some(compiled))
     }
 }
@@ -1843,6 +1862,8 @@ impl Drop for Waiting {
 
 struct ModuleLoader {
     bundled: BundledModules,
+    /// Searched in order after the plugin's own files.
+    bundled_dirs: Arc<[&'static BundledPlugin]>,
     require_root: Option<RequireRoot>,
     env: Table,
     codegen: CodegenQueue,
@@ -1851,8 +1872,6 @@ struct ModuleLoader {
 }
 
 impl ModuleLoader {
-    /// Bundled modules are tried first, so a plugin cannot shadow
-    /// `maki.truncate` and friends with a file of its own.
     fn plugin_source(&self, rel_path: &str, modname: &str) -> Result<Option<String>, mlua::Error> {
         let Some(root) = self.require_root.as_ref() else {
             return Ok(None);
@@ -1908,8 +1927,14 @@ impl ModuleLoader {
     /// wrote.
     ///
     /// Both forms Neovim accepts are tried, `<mod>.lua` before
-    /// `<mod>/init.lua`. Every bundled candidate is tried before any plugin
-    /// file, so a package still cannot shadow a bundled module.
+    /// `<mod>/init.lua`. A plugin's own files win over the bundled ones, so a
+    /// pack copied from a built-in plugin runs its own edits, not the
+    /// original. The shadowing stays private, because `loaded` belongs to
+    /// this one plugin and its copy never reaches another.
+    ///
+    /// Bundled modules come only from `bundled_dirs`, so a plugin reaches
+    /// its own files and `lib`, never another plugin's internals that could
+    /// change under it.
     ///
     /// The lookup reads with `std::fs` on purpose: a require of a module that
     /// does not yield then answers on its first poll, so it still works where
@@ -1920,19 +1945,21 @@ impl ModuleLoader {
 
         let mut func = None;
         for rel_path in &candidates {
-            if let Some(bytecode) = self.bundled.bytecode(rel_path)? {
-                func = Some(self.bind(
-                    lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
-                    modname,
-                )?);
+            if let Some(source) = self.plugin_source(rel_path, modname)? {
+                func = Some(self.bind(load_user_source(lua, modname, &source), modname)?);
                 break;
             }
         }
         if func.is_none() {
-            for rel_path in &candidates {
-                if let Some(source) = self.plugin_source(rel_path, modname)? {
-                    func = Some(self.bind(load_user_source(lua, modname, &source), modname)?);
-                    break;
+            'dirs: for &plugin in self.bundled_dirs.iter() {
+                for rel_path in &candidates {
+                    if let Some(bytecode) = self.bundled.bytecode(plugin, rel_path)? {
+                        func = Some(self.bind(
+                            lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
+                            modname,
+                        )?);
+                        break 'dirs;
+                    }
                 }
             }
         }
@@ -2607,7 +2634,8 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
         } => {
             let data = json_to_lua(lua, &data).unwrap_or(LuaValue::Nil);
             let is_turn_end = event == TURN_END_EVENT;
-            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message).await;
+            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message.map(|m| *m))
+                .await;
             if is_turn_end {
                 collect_turn_garbage(lua);
             }
@@ -2638,6 +2666,9 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
             }
+        }
+        HostHook::Flush(reply) => {
+            let _ = reply.send(());
         }
     }
 }
@@ -3905,11 +3936,12 @@ impl LuaRuntime {
         lua.set_app_data(KeymapStore::new());
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
         lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(PlanRowHandlers::default());
         lua.set_app_data(Arc::clone(&registry));
+        language::install(&lua);
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
         // The thread-locals outlive `self`. A strong `Lua` in them would close
@@ -4191,11 +4223,15 @@ impl LuaRuntime {
         &self,
         maki: mlua::Table,
         require_root: Option<RequireRoot>,
+        bundled_dirs: Arc<[&'static BundledPlugin]>,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
-        env.set("require", self.create_require_fn(&env, require_root)?)?;
+        env.set(
+            "require",
+            self.create_require_fn(&env, require_root, bundled_dirs)?,
+        )?;
 
         let meta = self.lua.create_table()?;
         meta.set("__index", self.lua.globals())?;
@@ -4204,15 +4240,17 @@ impl LuaRuntime {
         Ok(env)
     }
 
-    /// Bundled dirs go first so plugins can `require()` shared modules
-    /// (like `maki.truncate`) without touching the filesystem.
+    /// Bundled dirs back up the plugin's own files, so plugins can
+    /// `require()` shared modules (like `maki.truncate`).
     fn create_require_fn(
         &self,
         env: &mlua::Table,
         require_root: Option<RequireRoot>,
+        bundled_dirs: Arc<[&'static BundledPlugin]>,
     ) -> Result<Function, mlua::Error> {
         let loader = Arc::new(ModuleLoader {
             bundled: self.bundled.clone(),
+            bundled_dirs,
             require_root,
             env: env.clone(),
             codegen: self.codegen_queue.clone(),
@@ -4260,6 +4298,7 @@ impl LuaRuntime {
             revision_guard,
             package,
             authority,
+            also_requires,
         } = context;
         let map_err = |e: mlua::Error| PluginError::Lua {
             plugin: name.to_string(),
@@ -4282,6 +4321,12 @@ impl LuaRuntime {
             Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
             None => RequireRoot::sandboxed(dir),
         });
+        let own_bundled = bundled_plugin(&name).filter(|_| authority == DeclAuthority::Bundled);
+        let bundled_dirs: Arc<[&'static BundledPlugin]> = own_bundled
+            .into_iter()
+            .chain(also_requires)
+            .chain([lib_plugin()])
+            .collect();
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -4310,7 +4355,9 @@ impl LuaRuntime {
             .map_err(map_err)?;
             maki.set("pack", pack).map_err(map_err)?;
         }
-        let env = self.build_env(maki, require_root).map_err(map_err)?;
+        let env = self
+            .build_env(maki, require_root, bundled_dirs)
+            .map_err(map_err)?;
         if let Some(mut envs) = self.lua.app_data_mut::<PluginEnvs>() {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
         }
@@ -4329,6 +4376,20 @@ impl LuaRuntime {
             queue.revive(&name);
         }
 
+        // Config chunks ship no grammars. Registered right before the chunks
+        // run, so a chunk that fails takes it down with `rollback_load`.
+        if config.is_none() {
+            if let Some(plugin) = own_bundled {
+                language::add_provider(&self.lua, Provider::Bundled(plugin));
+            } else if let Some(dir) = &plugin_dir {
+                let pack = PackProvider {
+                    name: Arc::clone(&name),
+                    dir: dir.clone(),
+                    permissions: permissions.clone(),
+                };
+                language::add_provider(&self.lua, Provider::Pack(pack));
+            }
+        }
         // Chunks run in order against one environment, so a later file sees
         // what an earlier one registered. The first failure stops the rest.
         let exec_result = match load {
@@ -4459,7 +4520,8 @@ impl LuaRuntime {
 
     /// Undoes a load that failed after its chunks ran: the tools it was about
     /// to register, the package operations it queued, the providers it staged,
-    /// and the commands, keymaps, hints and slots it published on the way.
+    /// the grammars it offered, and the commands, keymaps, hints and slots it
+    /// published on the way.
     ///
     /// The provider grant is kept: a package whose load failed still owns its
     /// slugs, so the catalog client cannot take them over. Only the explicit
@@ -4487,6 +4549,7 @@ impl LuaRuntime {
         }
         crate::api::fs::clear_plugin_files(plugin);
         crate::api::net::close_plugin_conns(plugin);
+        language::remove_provider(&self.lua, plugin);
         let revision_guard = self.drop_plugin_keys(plugin);
         with_packs(&self.lua, |packs| packs.active.remove(plugin));
         if let Some(mut store) = self.lua.app_data_mut::<KeymapStore>() {
@@ -4729,10 +4792,7 @@ impl LuaRuntime {
         };
         spawn_local(async move {
             let slot = Some(gate.acquire().await);
-            let call = covered(
-                slot,
-                ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg)),
-            );
+            let call = covered(slot, ScopedFuture::new(lua.clone(), handle, func.call(arg)));
             if let Err(e) = call.await {
                 tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
@@ -4795,15 +4855,9 @@ async fn compute_header(
     let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
 
     match result {
-        Ok(LuaValue::String(s)) => match s.to_str() {
-            Ok(s) => HeaderResult::plain(s.to_owned()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(LuaValue::UserData(ud)) => match ud.borrow::<BufHandle>() {
-            Ok(h) => HeaderResult::Styled(h.buf.take()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(_) => HeaderResult::plain(tool.to_string()),
+        Ok(value) => {
+            normalize_header(value).unwrap_or_else(|| HeaderResult::plain(tool.to_string()))
+        }
         Err(e) => {
             tracing::warn!(plugin, tool, error = %e, "header fn call failed");
             HeaderResult::plain(tool.to_string())
@@ -4878,7 +4932,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                     break;
                 };
                 let _ = data.set("row", row);
-                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                if let Err(e) = scope.scope_future(func.call(LuaValue::Table(data))).await {
                     tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
                     break;
                 }
@@ -4967,23 +5021,15 @@ fn spawn_restore(
 }
 
 fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
+    let take_buf = |value: &LuaValue| {
+        let handle = value.as_userdata()?.borrow::<BufHandle>().ok()?;
+        Some(handle.buf.take())
+    };
     let (body, header) = match ret {
-        LuaValue::UserData(ud) => {
-            let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
-        }
+        LuaValue::UserData(_) => (Some(take_buf(ret)?), None),
         LuaValue::Table(t) => {
-            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            (body, header)
+            let field = |key: &str| take_buf(&t.get(key).ok()?);
+            (field("body"), field("header"))
         }
         // A nil restore leaves the output to the host, as a live call with no
         // body does. Returning None here would also lose the header that
@@ -5316,11 +5362,12 @@ async fn plan_form_rows(
     // table cannot say on its own.
     let owners: Arc<Mutex<RowOwners>> = Arc::default();
     let observer = Arc::clone(&owners);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        if let Some(LuaValue::Table(table)) = values.iter().next() {
-            observer.lock().expect("row owners").observe(plugin, table);
-        }
-    });
+    let observe: Arc<dyn ChainPolicy> =
+        Arc::new(Observer(move |plugin: &Arc<str>, values: &MultiValue| {
+            if let Some(LuaValue::Table(table)) = values.iter().next() {
+                observer.lock().expect("row owners").observe(plugin, table);
+            }
+        }));
     let answered =
         match lua.create_function(move |lua, _: MultiValue| rows_to_table(lua, &host_rows)) {
             Ok(default) => {
@@ -5538,15 +5585,15 @@ async fn run_prompt(
     // return a given table is the one that decided.
     let decided = Arc::new(Mutex::new(None::<(Table, Arc<str>)>));
     let observer = Arc::clone(&decided);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        let Some(LuaValue::Table(table)) = values.iter().next() else {
-            return;
-        };
-        let mut decided = observer.lock().expect("prompt decider");
-        if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
-            *decided = Some((table.clone(), Arc::clone(plugin)));
-        }
-    });
+    let observe: Arc<dyn ChainPolicy> =
+        Arc::new(Observer(move |plugin: &Arc<str>, values: &MultiValue| {
+            if let Some(LuaValue::Table(table)) = values.iter().next() {
+                let mut decided = observer.lock().expect("prompt decider");
+                if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
+                    *decided = Some((table.clone(), Arc::clone(plugin)));
+                }
+            }
+        }));
     let allow_layer = layer_delegation(lua, plugins, cost);
     let names = [slot];
     let chain = run_host_chain_with(lua, &names, default, args, &allow_layer, Some(observe));
@@ -6235,6 +6282,24 @@ pub fn spawn(
                                 let _ = reply.send(answer);
                             });
                         }
+                        Request::RunCompact { run, reply } => {
+                            let lua = rt.lua.clone();
+                            let plugins = Rc::clone(&rt.plugins);
+                            let gate = Rc::clone(&gate);
+                            spawn_local(async move {
+                                let _paced = GateGuard::new(&gate, None, None);
+                                let allow_layer =
+                                    layer_delegation(&lua, &plugins, AGENT_SLOT_COST);
+                                let state = CompactState::new(run.job, run.ctx);
+                                let chain = run_compact(&lua, &allow_layer, &state);
+                                let answer = run_abandonable(&lua, run.cancel, None, chain)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                state.close(&lua);
+                                let _ = reply.send(answer);
+                            });
+                        }
                         Request::RunInitLua {
                             source,
                             scope,
@@ -6290,11 +6355,14 @@ pub fn spawn(
                             let _ = hook_tx.send(HostHook::Autocmd {
                                 event,
                                 data,
-                                message,
+                                message: message.map(Box::new),
                             });
                         }
                         Request::EndSession(end) => {
                             let _ = hook_tx.send(HostHook::EndSession(end));
+                        }
+                        Request::FlushHostHooks(reply) => {
+                            let _ = hook_tx.send(HostHook::Flush(reply));
                         }
                         Request::Describe {
                             plugin,
@@ -6422,10 +6490,12 @@ mod tests {
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
+    use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
     use futures::FutureExt;
+    use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
     use std::future::poll_fn;
     use std::iter;
@@ -6446,7 +6516,7 @@ mod tests {
 
     fn test_lua() -> Lua {
         let lua = Lua::new();
-        lua.set_app_data(BufferStore::new());
+        lua.set_app_data(BufferStore::default());
         lua
     }
 
@@ -6550,6 +6620,7 @@ mod tests {
         Waiting,
         HighlightWait,
         Painter,
+        CompactState,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6576,6 +6647,7 @@ mod tests {
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::CompactState ; "compact_state")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6665,7 +6737,12 @@ mod tests {
                 });
                 let owed = OwedPaints::default();
 
-                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+                let observer = lua.create_function(|_, ()| Ok(())).unwrap();
+                let painter = busy_painter(Arc::clone(&buf), owed.clone(), observer);
+                let click = default_click(&buf, || lua.create_function(|_, ()| Ok(()))).unwrap();
+                assert!(click_fn(&buf).is_some());
+                drop_in_collector(&lua, (painter, click));
+                assert!(click_fn(&buf).is_none());
 
                 assert_eq!(
                     changes.load(Ordering::SeqCst),
@@ -6691,6 +6768,30 @@ mod tests {
                 assert!(
                     lock_cell(&handle).live_deadline().is_some(),
                     "the deadline must run again"
+                );
+            }
+            LuaOwned::CompactState => {
+                let (link, mut calls) = CompactLink::new();
+                let job = CompactJob {
+                    reason: CompactReason::Manual,
+                    instructions: None,
+                    model: String::new(),
+                    usable: 0,
+                    window: 0,
+                    transcript: Arc::default(),
+                    summarized: 0,
+                    previous: None,
+                    budget: None,
+                    link,
+                };
+                let state = CompactState::new(job, Value::Null);
+                state.open(&lua).unwrap();
+
+                drop_in_collector(&lua, state);
+
+                assert!(
+                    matches!(calls.try_recv(), Err(TryRecvError::Closed)),
+                    "the agent's wait must end"
                 );
             }
         }
@@ -6719,7 +6820,7 @@ mod tests {
         let scope = TaskScope::new(&lua, task_cell(None));
         let handle = {
             let _active = scope.enter();
-            let handle = with_task_bufs(&lua, |store| store.create()).unwrap();
+            let handle = BufHandle::scratch();
             lua.globals()
                 .set("buf", lua.create_userdata(handle.clone()).unwrap())
                 .unwrap();
@@ -6733,12 +6834,12 @@ mod tests {
         let shared = Arc::clone(&handle.buf);
         shared.append(SnapshotLine { spans: vec![] });
         assert!(lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_some());
+        assert!(click_fn(&shared).is_some());
         drop(scope);
         lua.globals().set("hit", false).unwrap();
         shared.append(SnapshotLine { spans: vec![] });
         assert!(!lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&shared).is_none());
     }
 
     fn task_cell(live: Option<LiveCtx>) -> TaskCell {

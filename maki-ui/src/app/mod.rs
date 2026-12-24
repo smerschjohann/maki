@@ -48,6 +48,7 @@ use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::scrollbar;
@@ -61,15 +62,16 @@ use crate::components::{
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
-    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
-    SharedMessages, ToolPart,
+    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
+    SharedBuf, SharedMessages, ToolPart,
 };
-use maki_config::UiConfig;
+use maki_config::PermissionRule;
 use maki_config::project::{self, GatedFile, TrustState};
+use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
@@ -251,6 +253,7 @@ enum KeyboardOwner {
     ModelPicker,
     LoginPicker,
     McpPicker,
+    Permissions,
     /// Nothing above holds the keyboard: the chat input, or the transcript of
     /// a tab with no input. It comes last because the command palette it
     /// answers is drawn under every modal above. Window bindings, global
@@ -565,6 +568,7 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
+    pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,
     pub(super) status_bar: StatusBar,
     pub status: Status,
@@ -582,6 +586,9 @@ pub struct App {
     /// [`Self::prompts`].
     prompts_opened: u64,
     pub(crate) run_id: u64,
+    /// The origin of the run the agent says it is in, which decides the turn
+    /// events plugins hear.
+    pub(super) runs: RunTracker,
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
@@ -613,13 +620,23 @@ pub struct App {
     /// both.
     pub(crate) picking: Option<String>,
     pub(crate) shared_history: Option<SharedMessages>,
+    /// The session's live working directory, shared with its usage ledger so a
+    /// `/cd` re-stamps the rounds that follow. `None` when nothing records it.
+    pub(crate) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
     last_sent: Option<Sent>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
+    /// What the config asks a new session to run with, which a tab keeps so a
+    /// loaded session resolves its level the same way.
+    pub(crate) session_defaults: SessionDefaults,
     pub(crate) permissions: Arc<PermissionManager>,
+    /// Rules `/permissions` removed from a permissions file. Every tab kept a
+    /// session copy of each, so the event loop has to clear them from all tabs
+    /// before a reload hands the sessions over.
+    pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
@@ -670,13 +687,14 @@ impl App {
         input_rules_reader: InputRulesReader,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
+        session_defaults: SessionDefaults,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model, &storage);
+        let state = SessionState::from_session(session, model, &storage, session_defaults);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(
@@ -722,6 +740,7 @@ impl App {
             file_picker: FilePickerModal::new(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
+            permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
             status: Status::Idle,
@@ -734,6 +753,7 @@ impl App {
             answer_tx: None,
             prompts_opened: 0,
             run_id: 0,
+            runs: RunTracker::default(),
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
@@ -750,13 +770,16 @@ impl App {
             usage_slot: Arc::new(ArcSwapOption::empty()),
             picking: None,
             shared_history: None,
+            usage_cwd: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             storage_writer,
             last_sent: None,
             shell: shell::ShellState::default(),
             ui_config,
+            session_defaults,
             permissions,
+            saved_rule_removals: Vec::new(),
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
@@ -976,6 +999,10 @@ impl App {
             .map_err(str::to_owned)?
             .clamped(&self.state.model);
         self.state.pending_thinking = None;
+        self.state.thinking_explicit = true;
+        // Seeding runs outside the app on tabs it does not own, and reads the
+        // meta, so the pick has to be there and not only in the state.
+        self.state.session_mut().meta.thinking_explicit = true;
         let stored = StoredThinking::from(self.state.thinking);
         self.storage_writer
             .persist(move |dir| persist_thinking(dir, stored));
@@ -1004,6 +1031,8 @@ impl App {
             "fast": self.state.fast,
             "supports_thinking": model.supports_thinking(),
             "supports_fast": model.supports_fast(),
+            "context_window": model.context_window,
+            "context_window_override": self.state.context_window,
         })
     }
 
@@ -1418,6 +1447,7 @@ impl App {
         try_picker!(self.rewind_picker);
         try_picker!(self.model_picker);
         try_picker!(self.file_picker);
+        try_picker!(self.permissions_picker);
         let zone = self.zone_at(row, column)?.zone;
         self.scroll_zone(zone, delta);
         Some(zone)
@@ -1658,6 +1688,10 @@ impl App {
                 }
                 McpPickerAction::Close => vec![],
             }),
+            KeyboardOwner::Permissions => {
+                let action = self.permissions_picker.handle_key(key);
+                Some(self.handle_permissions_action(action))
+            }
             KeyboardOwner::Chat => {
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
@@ -2573,6 +2607,7 @@ impl App {
             KeyboardOwner::ModelPicker => &self.model_picker,
             KeyboardOwner::LoginPicker => &self.login_picker,
             KeyboardOwner::McpPicker => &self.mcp_picker,
+            KeyboardOwner::Permissions => &self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2596,6 +2631,7 @@ impl App {
             KeyboardOwner::ModelPicker => &mut self.model_picker,
             KeyboardOwner::LoginPicker => &mut self.login_picker,
             KeyboardOwner::McpPicker => &mut self.mcp_picker,
+            KeyboardOwner::Permissions => &mut self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2764,33 +2800,37 @@ impl App {
         ])
     }
 
+    /// A chat of this session that can ask Lua to restore its tool bodies.
+    fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
+        let mut chat = Chat::new(
+            self.state.session.id,
+            id,
+            name,
+            self.ui_config.clone(),
+            self.lua_event_handle.clone(),
+        );
+        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat
+    }
+
+    /// Marks the subagent chats of the turn that are still running as ended.
     fn finish_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.retain_resolved_subagents(outcome, text);
-        self.chat_index.clear();
+        for (_, idx) in self.chat_index.drain() {
+            if !self.chats[idx].is_finished() {
+                self.chats[idx].mark_finished(outcome, text);
+            }
+        }
+        self.forget_untasked_parts();
     }
 
     /// Terminalizes every tool left in progress when a turn ends, sparing
     /// shell commands that outlive the agent.
     fn terminalize_turn(&mut self, message: &str) {
-        self.retain_resolved_subagents(TaskOutcome::Error, ERROR_TEXT);
+        self.finish_subagents(TaskOutcome::Error, ERROR_TEXT);
         self.chats[MAIN_CHAT].fail_in_progress_except(message.into(), self.shell.active_ids());
         for chat in self.chats.iter_mut().skip(1).filter(|c| c.plugin.is_none()) {
             chat.fail_in_progress_with_message(message.into());
         }
-    }
-
-    /// Marks unfinished subagent chats as ended and drops them from
-    /// `chat_index`.
-    fn retain_resolved_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.chat_index.retain(|_, &mut sub_idx| {
-            if self.chats[sub_idx].is_finished() {
-                true
-            } else {
-                self.chats[sub_idx].mark_finished(outcome, text);
-                false
-            }
-        });
-        self.forget_untasked_parts();
     }
 
     /// A paste walks the steps of [`Self::handle_key`] as the `<Paste>` key.
@@ -2828,6 +2868,7 @@ impl App {
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),
             KeyboardOwner::LoginPicker => self.login_picker.handle_paste(text),
             KeyboardOwner::McpPicker => self.mcp_picker.handle_paste(text),
+            KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
                 if !self.dispatch_on_screen_windows(&pressed, turn)

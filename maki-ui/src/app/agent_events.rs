@@ -9,6 +9,7 @@ use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
     RESTORE_RUN_ID,
 };
+use crate::app::session::tool_ids;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::components::permission_prompt::ProjectAnswers;
@@ -172,10 +173,12 @@ impl App {
             return;
         };
 
+        let origin = self.runs.observe(&envelope);
         maki_lua::agent_autocmd::dispatch(
             &self.lua_event_handle,
             &self.state.session.id,
             &envelope,
+            origin,
         );
 
         let subagent_id = envelope
@@ -262,9 +265,7 @@ impl App {
             }
             self.state
                 .session_mut()
-                .set_subagent_messages(tool_use_id, messages, |m| {
-                    m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-                });
+                .set_subagent_messages(tool_use_id, messages, tool_ids);
             return None;
         }
 
@@ -353,7 +354,7 @@ impl App {
             self.set_context_size(chat_idx, ctx_size);
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = subagent_id {
-                let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
+                let formatted = tc.usage.format_total_cost(self.chats[chat_idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);
             }
         }
@@ -461,7 +462,6 @@ impl App {
             ChatEventResult::Done => {
                 self.status_bar.clear_flash();
                 self.terminalize_turn(MISSING_TOOL_COMPLETION);
-                self.chat_index.clear();
                 self.status = Status::Idle;
                 if let Some(ExitOnDone { background_wait }) = self.exit_on_done {
                     self.exit_request = ExitRequest::Success;
@@ -480,7 +480,6 @@ impl App {
                 self.terminalize_turn(&message);
                 self.recoverable_queue = self.queue.text_messages();
                 self.queue.clear();
-                self.chat_index.clear();
                 if self.exits_on_done() {
                     self.exit_request = ExitRequest::Error;
                 }
@@ -523,18 +522,17 @@ impl App {
         if plugin.is_none() {
             self.chat_index.insert(id.clone(), idx);
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
-            if let Some(ref model) = subagent.model {
-                self.chats[MAIN_CHAT].update_tool_model(id, model);
+            // The row sits in the main chat, so its parent runs the session
+            // model, and only another model is worth naming.
+            if let Some(label) = subagent
+                .model
+                .as_deref()
+                .and_then(|model| self.state.model.subagent_label(model))
+            {
+                self.chats[MAIN_CHAT].update_tool_model(id, label);
             }
         }
-        let mut chat = Chat::new(
-            self.state.session.id,
-            Some(id),
-            subagent.name.clone(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        chat.set_restore_channel(self.restore_event_tx.clone());
+        let mut chat = self.new_chat(Some(id), subagent.name.clone());
         chat.plugin = plugin.clone();
         chat.clock = Some(TaskClock::start());
         fill_missing_subagent_info(&mut chat, subagent);

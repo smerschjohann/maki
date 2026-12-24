@@ -11,7 +11,9 @@ use color_eyre::eyre::Context;
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
+use maki_config::{
+    Config, ProjectConfig, install_model_settings, load_env_files, load_permissions,
+};
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
 use maki_storage::StateDir;
@@ -106,6 +108,10 @@ fn load_config(
     config.agent.max_turns = cli.max_turns;
     config.agent.max_budget_usd = cli.max_budget_usd;
     config.validate()?;
+    install_model_settings(
+        config.context_window,
+        config.provider.model_defaults.clone(),
+    );
     Ok(config)
 }
 
@@ -403,6 +409,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             timeouts,
+            state_dir: storage.clone(),
             prompt_slots,
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
@@ -432,6 +439,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             timeouts,
+            state_dir: storage.clone(),
             lua_handle: stack.plugin_host.event_handle(),
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
@@ -469,8 +477,14 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
 
     loop {
         for OpenSession { session, .. } in &mut tabs {
+            // Seeding is idempotent apart from a level the user picked, and
+            // `seed` leaves that alone, so a tab that has not spoken yet can be
+            // seeded on every pass without a set of the ones already done.
             if session.messages().is_empty() {
-                stack.config.session_defaults.seed(&mut session.meta);
+                stack
+                    .config
+                    .session_defaults
+                    .seed(&mut session.meta, &session.model);
             }
         }
 
@@ -498,6 +512,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 storage: storage.clone(),
                 config: stack.config.agent.clone(),
                 ui_config: stack.config.ui.clone(),
+                session_defaults: stack.config.session_defaults,
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
                 permissions: Arc::new(maki_agent::permissions::PermissionManager::new(

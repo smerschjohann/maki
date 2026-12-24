@@ -10,6 +10,7 @@ use futures::StreamExt;
 use maki_agent::cancel::CancelToken;
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::AgentError;
+use maki_providers::http::{HTTP_SCHEME, HTTPS_SCHEME};
 use maki_providers::plugin::{self, Hook, ProviderDecl, ProviderHooks, Registration};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_storage::StateDir;
@@ -65,8 +66,6 @@ const BASE_URL: &str = "base_url";
 const HEADERS: &str = "headers";
 const GET_JSON: &str = "get_json";
 const HTTP_OK: u16 = 200;
-const HTTP_SCHEME: &str = "http://";
-const HTTPS_SCHEME: &str = "https://";
 const PATH_PREFIX: char = '/';
 const NO_ORIGIN: &str = "the provider has no origin to resolve a path against";
 
@@ -118,6 +117,17 @@ struct SlotSpec {
     refines: Option<&'static str>,
 }
 
+impl SlotSpec {
+    const fn plain(name: &'static str) -> Self {
+        Self {
+            name,
+            positional: &[],
+            terminal: false,
+            refines: None,
+        }
+    }
+}
+
 impl HookSlot {
     /// Every slot, so the Lua entry names live in exactly one table: the one
     /// [`Self::spec`] holds.
@@ -133,47 +143,25 @@ impl HookSlot {
 
     const fn spec(self) -> SlotSpec {
         match self {
-            Self::Auth => SlotSpec {
-                name: AUTH,
-                positional: &[],
-                terminal: false,
-                refines: None,
-            },
-            Self::ListModels => SlotSpec {
-                name: LIST_MODELS,
-                positional: &[],
-                terminal: false,
-                refines: None,
-            },
+            Self::Auth => SlotSpec::plain(AUTH),
+            Self::ListModels => SlotSpec::plain(LIST_MODELS),
             Self::BuildBody => SlotSpec {
-                name: BUILD_BODY,
                 positional: &[BODY_FIELD, MODEL_FIELD],
-                terminal: false,
                 refines: Some(BODY_FIELD),
+                ..SlotSpec::plain(BUILD_BODY)
             },
             Self::MapError => SlotSpec {
-                name: MAP_ERROR,
                 positional: &[STATUS_FIELD, MESSAGE_FIELD],
-                terminal: false,
-                refines: None,
+                ..SlotSpec::plain(MAP_ERROR)
             },
-            Self::FetchUsage => SlotSpec {
-                name: FETCH_USAGE,
-                positional: &[],
-                terminal: false,
-                refines: None,
-            },
+            Self::FetchUsage => SlotSpec::plain(FETCH_USAGE),
             Self::Login => SlotSpec {
-                name: LOGIN,
-                positional: &[],
                 terminal: true,
-                refines: None,
+                ..SlotSpec::plain(LOGIN)
             },
             Self::Logout => SlotSpec {
-                name: LOGOUT,
-                positional: &[],
                 terminal: true,
-                refines: None,
+                ..SlotSpec::plain(LOGOUT)
             },
         }
     }
@@ -647,7 +635,7 @@ fn owned(slugs: &OwnedSlugs, slug: &str) -> LuaResult<()> {
 /// @param slug string Provider name.
 /// @return boolean
 #[lua_fn]
-fn is_selected(_lua: &Lua, #[ctx] owner: crate::api::Owner, slug: String) -> LuaResult<bool> {
+fn is_selected(_lua: &Lua, #[ctx] owner: Owner, slug: String) -> LuaResult<bool> {
     Ok(owner.granted_providers.contains(&slug))
 }
 
@@ -714,12 +702,8 @@ pub fn fetch_provider_usage<'a>(
             .await
             .map_err(|e| e.user_message())?
             .ok_or_else(|| format!("{slug} does not report usage"))?;
-        usage_value(&usage)
+        serde_json::to_value(&usage).map_err(|e| e.to_string())
     })
-}
-
-fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
-    serde_json::to_value(usage).map_err(|e| e.to_string())
 }
 
 /// Register a provider this plugin implements. Its models are addressed as
@@ -754,8 +738,8 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 ///           plus an error the hook can return as its own.
 ///
 /// A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
-/// `maki.provider.http_error`. Maki then retries and honours `retry-after` as
-/// it does for a built-in provider.
+/// `maki.provider.http_error`. Maki then retries and honours `retry-after` and
+/// `x-should-retry` as it does for a built-in provider.
 ///
 /// {spec} fields:
 ///   `slug` (string) Required. Letters, digits, `_` and `-`, starting with a
@@ -853,7 +837,8 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 ///            `"resolve"` before the first request, `"refresh"` after a 401
 ///            on the newest credentials, or `"reload"` to re-read stored
 ///            credentials after a login or another maki process changed them.
-///            Spend a refresh token only on `"refresh"`.
+///            Spend a refresh token only on `"refresh"`. Failing with a 400
+///            or 401 asks the user to log in again.
 ///            Omitting `base_url` keeps the current one. A returned header
 ///            replaces one maki or `openai.headers` sets.
 ///   `list_models` (function) `function(ctx)` returning model rows for a
@@ -906,12 +891,12 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 #[lua_fn(guard = Net)]
 fn register(
     lua: &Lua,
-    #[ctx] owner: crate::api::Owner,
+    #[ctx] owner: Owner,
     #[ctx] egress: NetEgress,
     #[ctx] grants: PluginPermissions,
     spec: Table,
 ) -> LuaResult<()> {
-    let crate::api::Owner {
+    let Owner {
         name: plugin,
         authority,
         granted_providers: granted,
@@ -1007,13 +992,15 @@ fn hook_slot(name: &str) -> Option<HookSlot> {
 
 /// Turn a failed `maki.net.request` response into a provider error. A hook
 /// returns it as `return nil, err`, and Maki handles it like a built-in
-/// provider's failure: a 429 or 5xx is retried and `retry-after` sets the
-/// wait. A hook that raises instead fails as a broken hook.
+/// provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait,
+/// and `x-should-retry: false` stops the retry. A hook that raises instead fails as
+/// a broken hook.
 ///
 /// {res} fields:
 ///   `status` (integer) Required. The HTTP status.
 ///   `body` (string) Required. Becomes the error message.
-///   `headers` (table) Only `retry-after` is read, case-insensitively.
+///   `headers` (table) Only `retry-after` and `x-should-retry` are read,
+///           case-insensitively.
 ///
 /// @param res table A response from `maki.net.request`.
 /// @return (userdata) A `ProviderError`. Opaque, but `tostring` renders it.
@@ -1180,7 +1167,7 @@ lua_table! {
     ///   models = { { prefixes = { "acme-large" }, tier = "strong" } },
     /// })
     /// ```
-    "maki.provider" => pub(crate) fn create_provider_table(perms: &PluginPermissions, owner: crate::api::Owner, egress: NetEgress, grants: PluginPermissions, tx: Option<UnboundedSender<UiAction>>), DOCS [
+    "maki.provider" => pub(crate) fn create_provider_table(perms: &PluginPermissions, owner: Owner, egress: NetEgress, grants: PluginPermissions, tx: Option<UnboundedSender<UiAction>>), DOCS [
         register(perms, owner, egress, grants),
         is_selected(owner),
         usage(tx),
@@ -1237,6 +1224,8 @@ mod tests {
     const BINARY_ERROR_TEXT: &str = "bad\u{fffd}\0response";
     const RETRY_AFTER: &str = "Retry-After";
     const RETRY_AFTER_SECS: &str = "7";
+    const SHOULD_RETRY: &str = "X-Should-Retry";
+    const SHOULD_RETRY_NO: &str = "false";
     const UNAUTHORIZED: u16 = 401;
     const RATE_LIMITED: u16 = 429;
     const HOOK_ERROR: &str = "balance unavailable";
@@ -1297,7 +1286,7 @@ mod tests {
             }],
         };
 
-        let value = json_to_lua(&lua, &usage_value(&usage).unwrap()).unwrap();
+        let value = json_to_lua(&lua, &serde_json::to_value(&usage).unwrap()).unwrap();
         let json = lua_to_json(&lua, &value).unwrap();
         assert_eq!(json["plan"], json!("lite"));
         assert_eq!(json["by_model_today"][0]["model"], json!("glm-5"));
@@ -1446,17 +1435,21 @@ mod tests {
         assert!(usage.limits.is_empty());
     }
 
-    fn lua_response(status: u16, retry_after: Option<&str>) -> String {
-        let headers = retry_after
-            .map(|secs| format!(r#", headers = {{ ["{RETRY_AFTER}"] = "{secs}" }}"#))
+    fn lua_response(status: u16, header: Option<(&str, &str)>) -> String {
+        let headers = header
+            .map(|(name, value)| format!(r#", headers = {{ ["{name}"] = "{value}" }}"#))
             .unwrap_or_default();
         format!("{{ status = {status}, body = [[{FAILED_BODY}]]{headers} }}")
     }
 
-    fn native_error(status: u16, retry_after: Option<&str>) -> AgentError {
+    fn native_error(status: u16, header: Option<(&str, &str)>) -> AgentError {
         AgentError::from_parts(
             status,
-            |name| retry_after.filter(|_| name.eq_ignore_ascii_case(RETRY_AFTER)),
+            |wanted| {
+                header
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| value)
+            },
             FAILED_BODY.to_owned(),
         )
     }
@@ -1497,20 +1490,21 @@ mod tests {
         tokio::join!(bridge.call(()), host).0
     }
 
-    /// The header is spelled `Retry-After`, the way servers send it, to show
-    /// that `http_error` still finds it.
+    /// The headers are spelled the way servers send them, to show that
+    /// `http_error` still finds them.
     #[test_case(UNAUTHORIZED, None ; "unauthorized")]
-    #[test_case(RATE_LIMITED, Some(RETRY_AFTER_SECS) ; "rate_limited_with_retry_after")]
+    #[test_case(RATE_LIMITED, Some((RETRY_AFTER, RETRY_AFTER_SECS)) ; "rate_limited_with_retry_after")]
+    #[test_case(RATE_LIMITED, Some((SHOULD_RETRY, SHOULD_RETRY_NO)) ; "rate_limited_with_a_refused_retry")]
     #[tokio::test]
-    async fn a_returned_http_error_is_the_native_error(status: u16, retry_after: Option<&str>) {
+    async fn a_returned_http_error_is_the_native_error(status: u16, header: Option<(&str, &str)>) {
         let source = format!(
             "return function() return nil, provider.http_error({}) end",
-            lua_response(status, retry_after)
+            lua_response(status, header)
         );
 
         let error = call_usage_hook(&source).await.unwrap_err();
 
-        assert_same_error(&error, &native_error(status, retry_after));
+        assert_same_error(&error, &native_error(status, header));
     }
 
     #[test]
@@ -1701,7 +1695,7 @@ mod tests {
         let table = create_provider_table(
             &lua,
             &PluginPermissions::trusted(),
-            crate::api::Owner {
+            Owner {
                 name: Arc::from(PLUGIN),
                 authority: DeclAuthority::ThirdParty,
                 granted_providers: Arc::from(vec![SLUG_NAME.to_owned()]),

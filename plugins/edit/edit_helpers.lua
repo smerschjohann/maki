@@ -3,8 +3,15 @@ local M = {}
 local LF = "\n"
 local CRLF = "\r\n"
 local SNIPPET_MAX_CHARS = 32
+local SNIPPET_LEAD_CHARS = 8
+local ELLIPSIS = "…"
 local LINE_CUT_MARKER = "..."
 local LAST_LINE_NOTE = "line %d was %q"
+local STALE_HINT = "line numbers are stale, %s"
+local STALE_MOVED = "that text is at line %d, shift the range"
+local STALE_GONE = "read the file again"
+local EXPECT_IS_PREFIX = "`expect` is only the start of that line, pass all of it"
+local DIFF_STAT = "+%d -%d"
 
 -- A tie stays LF, so the answer never depends on which ending the file happens
 -- to show first.
@@ -41,8 +48,8 @@ end
 function M.snippet(text: string): string
   local line = text:match("[^\n]*") or ""
   local cut = utf8.offset(line, SNIPPET_MAX_CHARS + 1)
-  if cut then
-    return line:sub(1, cut - 1) .. "…"
+  if cut and cut <= #line then
+    return line:sub(1, cut - 1) .. ELLIPSIS
   end
   return line
 end
@@ -67,6 +74,31 @@ local function line_matches(line, wanted)
   return shown ~= "" and text:sub(1, #shown) == shown
 end
 
+local function is_continuation_byte(byte)
+  return byte and byte >= 0x80 and byte < 0xC0
+end
+
+-- Two long lines that only differ past the cut would print the same snippet,
+-- so both then start shortly before their first difference.
+local function differing_snippets(actual, expected)
+  local shown, wanted = M.snippet(actual), M.snippet(expected)
+  if shown ~= wanted then
+    return shown, wanted
+  end
+  local diff = 1
+  while diff <= #actual and actual:byte(diff) == expected:byte(diff) do
+    diff += 1
+  end
+  while is_continuation_byte(actual:byte(diff)) do
+    diff -= 1
+  end
+  local from = utf8.offset(actual, -SNIPPET_LEAD_CHARS, diff)
+  if not from then
+    return shown, wanted
+  end
+  return ELLIPSIS .. M.snippet(actual:sub(from)), ELLIPSIS .. M.snippet(expected:sub(from))
+end
+
 local function nearest_line(lines, wanted, from)
   for distance = 1, #lines do
     for _, i in ipairs({ from - distance, from + distance }) do
@@ -85,15 +117,18 @@ local function stale_line_error(lines, start_line, expected)
   if line_matches(lines[start_line], wanted) then
     return nil
   end
+  local text = trim(lines[start_line])
   local found = wanted ~= "" and nearest_line(lines, wanted, start_line)
-  local hint = found and string.format("that text is at line %d, shift the range", found) or "read the file again"
-  return string.format(
-    "line %d is %q, not %q: line numbers are stale, %s",
-    start_line,
-    M.snippet(lines[start_line]),
-    M.snippet(expected),
-    hint
-  )
+  local hint
+  if found then
+    hint = STALE_HINT:format(STALE_MOVED:format(found))
+  elseif wanted ~= "" and text:sub(1, #wanted) == wanted then
+    hint = EXPECT_IS_PREFIX
+  else
+    hint = STALE_HINT:format(STALE_GONE)
+  end
+  local shown, quoted = differing_snippets(text, wanted)
+  return string.format("line %d is %q, not %q: %s", start_line, shown, quoted, hint)
 end
 
 function M.replace_lines(content, start_line, end_line, new_string, expected_first_line)
@@ -147,14 +182,8 @@ function M.last_line_note(before, start_line, end_line)
   return string.format(LAST_LINE_NOTE, end_line, M.snippet(trim(split_lines(before)[end_line])))
 end
 
--- What the model needs to keep its line numbers right after an edit: every
--- line below the change moved by the same amount. Nothing when no line moved.
-function M.shift_note(before, after)
-  local old, new = split_lines(before), split_lines(after)
-  local delta = #new - #old
-  if delta == 0 then
-    return nil
-  end
+-- How many lines {old} and {new} share at the start, and then at the end.
+local function common_ends(old, new)
   local shortest = math.min(#old, #new)
   local head = 0
   while head < shortest and old[head + 1] == new[head + 1] do
@@ -164,6 +193,34 @@ function M.shift_note(before, after)
   while tail < shortest - head and old[#old - tail] == new[#new - tail] do
     tail += 1
   end
+  return head, tail
+end
+
+-- `+added -removed` lines over {blocks} of `old` and `new` text, each one
+-- applied `times` times (default 1). Lines both sides of a block share at
+-- either end are context the model quoted, not a change.
+function M.diff_stat(blocks)
+  local added, removed = 0, 0
+  for _, b in ipairs(blocks) do
+    local old = b.old == "" and {} or split_lines(b.old)
+    local new = b.new == "" and {} or split_lines(b.new)
+    local head, tail = common_ends(old, new)
+    local times = b.times or 1
+    added += (#new - head - tail) * times
+    removed += (#old - head - tail) * times
+  end
+  return DIFF_STAT:format(added, removed)
+end
+
+-- What the model needs to keep its line numbers right after an edit: every
+-- line below the change moved by the same amount. Nothing when no line moved.
+function M.shift_note(before, after)
+  local old, new = split_lines(before), split_lines(after)
+  local delta = #new - #old
+  if delta == 0 then
+    return nil
+  end
+  local _, tail = common_ends(old, new)
   if tail == 0 then
     return nil
   end

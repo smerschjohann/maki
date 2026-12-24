@@ -67,6 +67,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `always_fast` | bool | `false` | Start every session with fast mode (Anthropic Opus or eligible Codex subscription models, ignored elsewhere) |
 | `always_workflow` | bool | `false` | Start every session with workflow mode (task callable inside code_execution) |
 | `always_thinking` | bool \| string | `none` | Pin the thinking level of every new session: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Unset, new sessions start at the last `/thinking` level |
+| `context_window` | u32 | `none` | Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size) |
 
 ### `ui`
 
@@ -153,6 +154,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
 | `model_in_prompt` | bool | `true` | - | Include the model identifier in the default system prompt environment and in switch updates. A custom system template that uses `{model}` always states it |
+| `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models stay on `summarized`, and so does a model whose API refuses `updates`, until restart |
 
 ### `provider`
 
@@ -168,6 +170,32 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `retry_max_ms` | u64 | `60000` | 1 | Cap on the guessed retry backoff (milliseconds) |
 | `max_retries` | u32 | `5` | - | Max retries on a rate limit the server sent no Retry-After for, 0 to never retry them |
 | `max_timeout_retries` | u32 | `10` | - | Max retries on stream timeouts |
+
+### `provider.models`
+
+A default for one model or for every model of one provider. A key is a provider slug or a qualified `provider/model-id` spec, and an exact spec wins over the slug for its provider:
+
+```lua
+maki.setup({
+    provider = {
+        models = {
+            anthropic = { thinking = "high" },
+            ["anthropic/claude-opus-4-5"] = { thinking = "xhigh", context_window = 400000 },
+        },
+    },
+})
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `thinking` | bool \| string | `none` | Level the session opens with: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left |
+| `context_window` | u32 | `none` | Window for that model in tokens. Beats a `context_window` in `providers.toml`. Under a provider key it only ever lowers, so name the model to raise one |
+
+`thinking` sets the level a session opens with. It beats `always_thinking` and the level a previous `/thinking` left, and a `/thinking` you run in that session beats it.
+
+`context_window` states the window for that model. A `providers.toml` model row beats the entry for the provider, so `/context model` keeps working beside a slug entry. Under a provider key the window only ever lowers, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one. A session cap from `/context` lowers further still. See [window size](/docs/context/#window-size).
+
+A project `init.lua` adds its own models beside the global ones, and an entry for a key both files set fills in only the fields it names.
 
 ### `storage`
 
@@ -360,7 +388,7 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `max_line_bytes` | integer | `500` | 80 | Truncate lines the model sees at this many bytes. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
-| `max_single_line_bytes` | integer | `8192` | 80 | Truncate a line read alone (`limit=1`) at this many bytes, so the model can get a line `max_line_bytes` cut. |
+| `max_single_line_bytes` | integer | `8192` | 80 | Truncate a line read alone (`limit=1`) at this many bytes, so the model can read a long line in full. |
 
 ### `plugins.skill`
 
@@ -374,8 +402,11 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
+| `allow_model_tier` | boolean | `true` | - | Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names. |
+| `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
+| `keep_days` | integer | `7` | -1 | Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
-| `live_lines` | integer | `4` | 1 | Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12. |
+| `live_lines` | integer | `3` | 1 | Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
 
 ### `plugins.webfetch`

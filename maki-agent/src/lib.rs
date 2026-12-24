@@ -25,8 +25,8 @@ mod session_control;
 pub use session_control::{Activity, Delivery, EndReason, SessionControl};
 mod session_loop;
 pub use agent::{
-    Agent, AgentParams, AgentRunParams, CompactReason, Cutter, DisplayItem, History,
-    HistorySnapshot, HostPrompt, Instructions, LoadedInstructions, ModelSlot, RunContext,
+    Agent, AgentParams, AgentRunParams, CompactReason, CompactTrigger, Cutter, DisplayItem,
+    History, HistorySnapshot, HostPrompt, Instructions, LoadedInstructions, ModelSlot, RunContext,
     RunContextBuilder, SharedMessages, Transcript, UNAVAILABLE_RESULT, USER_CANCEL_MARKER,
     close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_instruction_file,
     observation_detail, observation_line, unbind_thinking,
@@ -37,6 +37,7 @@ pub use live_session::{
     AgentSeed, BackgroundNotice, CompactRequest, MailboxError, SessionMailbox, TaskLabel,
     receipt_tag, result_notice,
 };
+use maki_config::model_thinking_default;
 pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
@@ -58,10 +59,11 @@ pub use maki_providers::{
 };
 pub use types::{
     AgentEvent, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason, Envelope, EventSender,
-    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, NO_FILES_FOUND,
-    PartStatus, RunLedger, RunTotals, SessionEndReason, SessionEvents, SharedBuf, SnapshotLine,
-    SnapshotSpan, SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent,
-    ToolInput, ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, event_stream,
+    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId, InstructionBlock,
+    NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SessionEndReason,
+    SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, SteerKind,
+    SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolPart, ToolStartEvent,
+    TurnCompleteEvent, UiWaker, event_stream, parse_reveal, reveal_style,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -86,13 +88,10 @@ pub enum ExtractedCommand {
     /// since a command like `/compact` rewrites the history the later messages
     /// land in.
     Interrupt(Vec<AgentInput>),
-    /// Carries the guidance from `/compact <instructions>`, for this one
-    /// summary. {reason} tells a typed `/compact` from a plugin's
-    /// `maki.session.request_compact`.
-    Compact {
-        instructions: Option<String>,
-        reason: CompactReason,
-    },
+    /// A typed `/compact` with the user's words, or a plugin's request just as
+    /// it came out of the mailbox, so a request that was deferred once
+    /// remembers it.
+    Compact(CompactTrigger),
 }
 
 pub trait InterruptSource: Send + Sync {
@@ -168,11 +167,14 @@ impl AgentInput {
     /// What a host with no toggle UI sends. `-p`, the SDK and ACP know nothing
     /// about the toggles beyond what config says, so they all build their input
     /// here and a knob added to [`SessionDefaults`] reaches every one of them.
+    /// `spec` picks the level `provider.models` pins for the model, the way
+    /// [`SessionDefaults::seed`] does for the tabs.
     pub fn from_defaults(
         message: String,
         mode: AgentMode,
         images: Vec<ImageSource>,
         defaults: SessionDefaults,
+        spec: &str,
         source: InputSource,
     ) -> Self {
         Self {
@@ -181,7 +183,7 @@ impl AgentInput {
             images,
             preamble: Vec::new(),
             earlier: Vec::new(),
-            thinking: defaults.thinking.into(),
+            thinking: model_thinking_default(spec).or(defaults.thinking).into(),
             fast: defaults.fast,
             workflow: defaults.workflow,
             prompt: None,

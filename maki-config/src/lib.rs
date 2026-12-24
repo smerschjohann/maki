@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use maki_config_macro::{ConfigSection, Merge};
 use maki_storage::paths;
@@ -16,7 +18,7 @@ use strum::VariantArray;
 use thiserror::Error;
 use tracing::warn;
 
-const PROJECT_DIR: &str = ".maki";
+pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
@@ -27,6 +29,49 @@ pub const UNTRUSTED_PROJECT_WRITE: &str =
 /// from any session or tab of this process land one after another instead of
 /// the last write dropping the others.
 static PERMISSION_WRITE: Mutex<()> = Mutex::new(());
+
+/// The model settings a loaded `Config` leaves for resolution to read. A
+/// config load installs both halves and a reload replaces them together, so a
+/// load path cannot set the ceiling and forget the table, or the reverse.
+#[derive(Debug, Clone, Default)]
+struct ModelSettings {
+    ceiling: Option<u32>,
+    models: BTreeMap<String, ModelDefaults>,
+}
+
+static MODEL_SETTINGS: LazyLock<ArcSwap<ModelSettings>> =
+    LazyLock::new(|| ArcSwap::from_pointee(ModelSettings::default()));
+
+/// Model resolution reads this rather than a `Config`, because
+/// `maki-providers` resolves a model without holding one.
+pub fn install_model_settings(ceiling: Option<u32>, models: BTreeMap<String, ModelDefaults>) {
+    MODEL_SETTINGS.store(Arc::new(ModelSettings { ceiling, models }));
+}
+
+/// The installed global ceiling, `None` when this process has none.
+pub fn context_ceiling() -> Option<u32> {
+    MODEL_SETTINGS.load().ceiling
+}
+
+/// The `provider.models` entry under `spec`'s own key, `None` when it has none.
+pub fn model_entry(spec: &str) -> Option<ModelDefaults> {
+    MODEL_SETTINGS.load().models.get(spec).cloned()
+}
+
+/// The `provider.models` entry under a provider slug's key.
+pub fn provider_entry(provider: &str) -> Option<ModelDefaults> {
+    MODEL_SETTINGS.load().models.get(provider).cloned()
+}
+
+/// The level `provider.models` pins for `spec`: its own entry first, then the
+/// one for the provider it names. A field an entry leaves out falls through to
+/// the entry below it, the way the window does.
+pub fn model_thinking_default(spec: &str) -> Option<StoredThinking> {
+    let provider = spec.split_once('/').map_or(spec, |(provider, _)| provider);
+    model_entry(spec)
+        .and_then(|entry| entry.thinking)
+        .or_else(|| provider_entry(provider).and_then(|entry| entry.thinking))
+}
 
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
@@ -103,12 +148,14 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "compaction",
     "completion",
     "deepseek",
     "edit",
     "glob",
     "grep",
     "index",
+    "languages",
     "list",
     "memory",
     "mistral",
@@ -142,9 +189,15 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
     "tensorx",
 ];
 
-/// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
-/// so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
+/// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
+/// register no tool, so their names stay free for MCP servers and are not valid tool names.
+pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "compaction",
+    "completion",
+    "languages",
+    "sessions",
+    "thinking",
+];
 
 /// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
@@ -152,6 +205,7 @@ pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"]
 pub const FILE_WRITE_TOOLS: &[&str] = &["write", "edit", "multiedit", "edit_lines", "insert_lines"];
 
 const WILDCARD_LABEL: &str = "*.";
+const WILDCARD_TABLE: &str = "*";
 const LABEL_SEPARATOR: char = '.';
 const WILDCARD: char = '*';
 const PORT_SEPARATOR: char = ':';
@@ -390,6 +444,14 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
     },
+    ConfigField {
+        name: "context_window",
+        ty: "u32",
+        default: ConfigValue::Str("none"),
+        min: None,
+        env: None,
+        description: "Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size)",
+    },
 ];
 
 /// Expand `${VAR}` references in a config value from the process environment.
@@ -441,6 +503,12 @@ pub enum ConfigError {
     },
     #[error("invalid config: always_thinking: {0}")]
     Thinking(#[from] ThinkingParseError),
+    #[error("invalid config: provider.models.{model}.thinking: {source}")]
+    ModelThinking {
+        model: String,
+        #[source]
+        source: ThinkingParseError,
+    },
     #[error(
         "invalid config: plugins.{plugin}: no bundled plugin or installed \
          package is named \"{plugin}\" (available: {valid})"
@@ -486,6 +554,14 @@ fn check(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplay {
+    #[default]
+    Summarized,
+    Updates,
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AlwaysThinking {
@@ -503,6 +579,22 @@ impl AlwaysThinking {
             Self::Mode(s) => StoredThinking::parse_setting(&s),
         }
     }
+}
+
+/// One `provider.models` entry as written. Its key is a provider slug or a
+/// qualified `provider/model-id` spec.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq, Merge)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelFileConfig {
+    pub thinking: Option<AlwaysThinking>,
+    pub context_window: Option<u32>,
+}
+
+/// One `provider.models` entry, resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelDefaults {
+    pub thinking: Option<StoredThinking>,
+    pub context_window: Option<u32>,
 }
 
 /// The `always_*` knobs that seed a session's own toggles.
@@ -523,14 +615,29 @@ impl SessionDefaults {
     /// opinion" and leaves the session's own toggle alone, so a `/fast` from an
     /// earlier run survives a config that never mentions it.
     ///
-    /// The model is nobody's business here. `RequestOptions::clamped` is the
-    /// single gate for what the model can actually do, and the model can still
-    /// change after this runs.
-    pub fn seed(self, meta: &mut SessionMeta) {
+    /// `spec` picks the level `provider.models` pins for that model, which
+    /// beats `always_thinking` and the level a previous `/thinking` left.
+    /// `RequestOptions::clamped` stays the gate for what the model can honour,
+    /// and the model can still change after this runs.
+    ///
+    /// A level the user picked for the session beats all of it. Seeding can run
+    /// again on a tab that has not spoken yet, so that flag is what keeps a
+    /// config reload from putting an entry over a `/thinking`.
+    /// The level a session on `spec` runs with, or `None` when nothing states
+    /// one. Opening a session and switching the model mid-session both resolve
+    /// through this, so the two cannot disagree about what the config asks for.
+    pub fn thinking_for(&self, spec: &str) -> Option<StoredThinking> {
+        model_thinking_default(spec).or(self.thinking)
+    }
+
+    pub fn seed(self, meta: &mut SessionMeta, spec: &str) {
         meta.fast |= self.fast;
         meta.workflow |= self.workflow;
-        if self.thinking.is_some() {
-            meta.thinking = self.thinking;
+        if meta.thinking_explicit {
+            return;
+        }
+        if let Some(thinking) = self.thinking_for(spec) {
+            meta.thinking = Some(thinking);
         }
     }
 }
@@ -542,6 +649,9 @@ pub struct RawConfig {
     pub always_fast: Option<bool>,
     pub always_workflow: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
+    /// Ceiling for every model that does not state its own window. A
+    /// provider's `context_window` replaces it for that provider.
+    pub context_window: Option<u32>,
     #[serde(default)]
     #[merge(nested)]
     pub ui: UiFileConfig,
@@ -576,6 +686,27 @@ fn merge_plugins(
     }
 }
 
+/// A project file adds its own models beside the global ones, so a project
+/// entry for one model leaves the global ones for the rest alone. An entry for
+/// a key both files set fills in only the fields it names, which is what the
+/// lookup does at runtime, so a project that pins a window for one model keeps
+/// the level the global file gave it.
+fn merge_provider_models(
+    base: &mut Option<BTreeMap<String, ModelFileConfig>>,
+    overlay: Option<BTreeMap<String, ModelFileConfig>>,
+) {
+    let Some(overlay) = overlay else { return };
+    let base = base.get_or_insert_with(BTreeMap::new);
+    for (key, entry) in overlay {
+        match base.get_mut(&key) {
+            Some(current) => current.merge(entry),
+            None => {
+                base.insert(key, entry);
+            }
+        }
+    }
+}
+
 impl RawConfig {
     /// `packages` are the external package names discovery found. They are
     /// passed in rather than stored, because an installed package is host
@@ -587,6 +718,7 @@ impl RawConfig {
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         Ok(Config {
             always_yolo: self.always_yolo.unwrap_or(false),
+            context_window: self.context_window.filter(|window| *window > 0),
             session_defaults: SessionDefaults {
                 fast: self.always_fast.unwrap_or(false),
                 workflow: self.always_workflow.unwrap_or(false),
@@ -812,6 +944,7 @@ pub struct AgentFileConfig {
     pub rtk: Option<bool>,
     pub shell: Option<ShellPreference>,
     pub model_in_prompt: Option<bool>,
+    pub thinking_display: Option<ThinkingDisplay>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -827,6 +960,9 @@ pub struct ProviderFileConfig {
     pub retry_max_ms: Option<u64>,
     pub max_retries: Option<u32>,
     pub max_timeout_retries: Option<u32>,
+    /// Per-model settings, keyed by provider slug or qualified spec.
+    #[merge(with = merge_provider_models)]
+    pub models: Option<BTreeMap<String, ModelFileConfig>>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1038,8 +1174,6 @@ pub enum PermissionTarget {
     Project(ProjectConfig),
 }
 
-use std::sync::Arc;
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ToolKey {
     Wildcard,
@@ -1178,11 +1312,24 @@ pub enum ToolKeyParseError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRule {
     pub tool: ToolKey,
     pub scope: Option<String>,
     pub effect: Effect,
+}
+
+/// The file a saved rule lives in, so a viewer edits the one it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleOrigin {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigRuleView {
+    pub rule: PermissionRule,
+    pub origin: RuleOrigin,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1196,6 +1343,8 @@ pub struct PermissionsConfig {
 #[derive(Clone)]
 pub struct Config {
     pub always_yolo: bool,
+    /// Tokens. `None` means no global ceiling.
+    pub context_window: Option<u32>,
     pub session_defaults: SessionDefaults,
     pub ui: UiConfig,
     pub agent: AgentConfig,
@@ -1453,6 +1602,14 @@ pub struct AgentConfig {
     )]
     pub model_in_prompt: bool,
 
+    #[config(
+        default = ThinkingDisplay::Summarized,
+        ty = "string",
+        default_doc = "summarized",
+        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models stay on `summarized`, and so does a model whose API refuses `updates`, until restart"
+    )]
+    pub thinking_display: ThinkingDisplay,
+
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
@@ -1493,6 +1650,7 @@ impl AgentConfig {
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             model_in_prompt: file.model_in_prompt.unwrap_or(true),
+            thinking_display: file.thinking_display.unwrap_or_default(),
             max_turns: None,
             max_budget_usd: None,
             allowed_tools: Vec::new(),
@@ -1527,6 +1685,9 @@ pub struct ProviderConfig {
 
     #[config(skip)]
     pub model_policy: ModelPolicy,
+
+    #[config(skip)]
+    pub model_defaults: BTreeMap<String, ModelDefaults>,
 
     #[config(key = "connect_timeout_secs", ty = "u64", default = DEFAULT_CONNECT_TIMEOUT_SECS,
              min = MIN_CONNECT_TIMEOUT_SECS, val = "self.connect_timeout.as_secs()",
@@ -1564,19 +1725,7 @@ pub struct ProviderConfig {
 
 impl Default for ProviderConfig {
     fn default() -> Self {
-        Self {
-            default_model: None,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
-            model_policy: ModelPolicy::allow_all(),
-            connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
-            low_speed_timeout: Duration::from_secs(DEFAULT_LOW_SPEED_TIMEOUT_SECS),
-            stream_timeout: Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS),
-            retry_base_ms: DEFAULT_RETRY_BASE_MS,
-            retry_max_ms: DEFAULT_RETRY_MAX_MS,
-            max_retries: DEFAULT_MAX_RETRIES,
-            max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
-        }
+        Self::from_file(ProviderFileConfig::default()).expect("empty model policy is valid")
     }
 }
 
@@ -1585,11 +1734,13 @@ impl ProviderConfig {
         let allowed_models = f.allowed_models.unwrap_or_default();
         let excluded_models = f.excluded_models.unwrap_or_default();
         let model_policy = ModelPolicy::new(&allowed_models, &excluded_models)?;
+        let model_defaults = resolve_model_defaults(f.models)?;
         Ok(Self {
             default_model: f.default_model,
             allowed_models,
             excluded_models,
             model_policy,
+            model_defaults,
             connect_timeout: Duration::from_secs(
                 f.connect_timeout_secs
                     .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
@@ -1607,6 +1758,32 @@ impl ProviderConfig {
             max_timeout_retries: f.max_timeout_retries.unwrap_or(DEFAULT_MAX_TIMEOUT_RETRIES),
         })
     }
+}
+
+/// A window of `0` states nothing, so it drops the way the top-level
+/// `context_window` drops one.
+fn resolve_model_defaults(
+    models: Option<BTreeMap<String, ModelFileConfig>>,
+) -> Result<BTreeMap<String, ModelDefaults>, ConfigError> {
+    let mut resolved = BTreeMap::new();
+    for (model, entry) in models.unwrap_or_default() {
+        let thinking = entry
+            .thinking
+            .map(AlwaysThinking::resolve)
+            .transpose()
+            .map_err(|source| ConfigError::ModelThinking {
+                model: model.clone(),
+                source,
+            })?;
+        resolved.insert(
+            model,
+            ModelDefaults {
+                thinking,
+                context_window: entry.context_window.filter(|window| *window > 0),
+            },
+        );
+    }
+    Ok(resolved)
 }
 
 #[derive(Debug, Clone)]
@@ -1685,11 +1862,7 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        Self {
-            max_log_bytes: DEFAULT_MAX_LOG_BYTES_MB * 1024 * 1024,
-            max_log_files: DEFAULT_MAX_LOG_FILES,
-            input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
-        }
+        Self::from_file(StorageFileConfig::default())
     }
 }
 
@@ -1823,7 +1996,7 @@ impl InstructionsConfig {
         for entry in file.overrides {
             resolved.push(ProjectOverride {
                 path_matcher: compiled_matcher(entry.path.as_deref(), compile_path_glob)?,
-                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_remote_glob)?,
+                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_glob)?,
                 path: entry.path,
                 remote: entry.remote,
                 files: entry.files,
@@ -1893,13 +2066,10 @@ fn compiled_matcher(
 /// `path` patterns name local directories, so `~` expands like
 /// `trust.paths`; `remote` patterns match the normalized URL instead.
 fn compile_path_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
-    GlobBuilder::new(&expand_home(pattern))
-        .literal_separator(true)
-        .build()
-        .map(|glob| glob.compile_matcher())
+    compile_glob(&expand_home(pattern))
 }
 
-fn compile_remote_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+fn compile_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
@@ -2400,6 +2570,17 @@ fn parse_mcp_server_table(
     }
 }
 
+fn push_mcp_rules(rules: &mut Vec<PermissionRule>, mcp_rules: &[PermissionRule]) {
+    for effect in [Effect::Deny, Effect::Allow] {
+        rules.extend(
+            mcp_rules
+                .iter()
+                .filter(|rule| rule.effect == effect)
+                .cloned(),
+        );
+    }
+}
+
 fn build_permissions(
     global: PermissionsFileConfig,
     project: PermissionsFileConfig,
@@ -2451,30 +2632,12 @@ fn build_permissions(
     }
 
     let mut rules = Vec::new();
-    for rule in &global.mcp_rules {
-        if rule.effect == Effect::Deny {
-            rules.push(rule.clone());
-        }
-    }
-    for rule in &global.mcp_rules {
-        if rule.effect == Effect::Allow {
-            rules.push(rule.clone());
-        }
-    }
+    push_mcp_rules(&mut rules, &global.mcp_rules);
     for tools in [&global.tools, &project.tools] {
         push_rules(&mut rules, tools, Effect::Deny);
         push_rules(&mut rules, tools, Effect::Allow);
     }
-    for rule in &project.mcp_rules {
-        if rule.effect == Effect::Deny {
-            rules.push(rule.clone());
-        }
-    }
-    for rule in &project.mcp_rules {
-        if rule.effect == Effect::Allow {
-            rules.push(rule.clone());
-        }
-    }
+    push_mcp_rules(&mut rules, &project.mcp_rules);
     PermissionsConfig {
         default,
         tool_defaults,
@@ -2517,36 +2680,117 @@ pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
     load_permissions_inner(paths::config_dir().ok().as_deref(), project_config)
 }
 
-fn load_permissions_inner(
+/// Both permissions files as they will be enforced. The only reader of them,
+/// so anything that lists rules cannot drift from what the manager applies.
+#[derive(Default)]
+struct PermissionLayers {
+    global: PermissionsFileConfig,
+    project: PermissionsFileConfig,
+    errors: Vec<String>,
+}
+
+fn read_permission_layers(
     global_dir: Option<&Path>,
     project_config: &ProjectConfig,
-) -> PermissionsConfig {
-    let global_perms = global_dir
-        .and_then(|dir| read_permissions_file(&dir.join(PERMISSIONS_FILE)))
-        .unwrap_or_default();
+) -> PermissionLayers {
+    let mut layers = PermissionLayers::default();
+
+    if let Some(dir) = global_dir {
+        match read_permissions_strict(&dir.join(PERMISSIONS_FILE)) {
+            Ok(global) => layers.global = global,
+            Err(e) => layers.errors.push(e),
+        }
+    }
 
     // The one deliberate exception to the gate: read at any trust level so a
     // repository can narrow the agent inside it, then stripped down to its deny
     // scopes when nobody vouched for the folder.
-    let mut project_perms =
-        read_permissions_file(&project_config.project_file(GatedFile::Permissions))
-            .unwrap_or_default();
-    if !project_config.is_trusted() {
-        project_perms.restrict_to_deny_scopes();
+    match read_permissions_strict(&project_config.project_file(GatedFile::Permissions)) {
+        Ok(mut project) => {
+            if !project_config.is_trusted() {
+                project.restrict_to_deny_scopes();
+            }
+            layers.project = project;
+        }
+        Err(e) => layers.errors.push(e),
     }
-
-    build_permissions(global_perms, project_perms)
+    layers
 }
 
-fn read_permissions_file(path: &Path) -> Option<PermissionsFileConfig> {
-    let content = fs::read_to_string(path).ok()?;
-    match toml::from_str(&content) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to parse permissions");
-            None
-        }
+fn load_permissions_inner(
+    global_dir: Option<&Path>,
+    project_config: &ProjectConfig,
+) -> PermissionsConfig {
+    let layers = read_permission_layers(global_dir, project_config);
+    for error in layers.errors {
+        warn!(error = %error, "failed to load permissions");
     }
+    build_permissions(layers.global, layers.project)
+}
+
+/// Every saved rule, tagged with the file it came from, for a viewer that
+/// removes the one it shows. An untrusted project contributes only its denies,
+/// exactly as [`load_permissions`] enforces them.
+pub fn config_rule_views(project_config: &ProjectConfig) -> Result<Vec<ConfigRuleView>, String> {
+    config_rule_views_inner(paths::config_dir().ok().as_deref(), project_config)
+}
+
+fn config_rule_views_inner(
+    global_dir: Option<&Path>,
+    project_config: &ProjectConfig,
+) -> Result<Vec<ConfigRuleView>, String> {
+    let layers = read_permission_layers(global_dir, project_config);
+    if let Some(error) = layers.errors.first() {
+        return Err(error.clone());
+    }
+
+    let mut views = Vec::new();
+    push_file_views(&mut views, RuleOrigin::Global, &layers.global);
+    push_file_views(&mut views, RuleOrigin::Project, &layers.project);
+    Ok(views)
+}
+
+fn push_file_views(
+    views: &mut Vec<ConfigRuleView>,
+    origin: RuleOrigin,
+    perms: &PermissionsFileConfig,
+) {
+    let mut rules = perms.mcp_rules.clone();
+    for (tool, default) in &perms.mcp_defaults {
+        let effect = match default {
+            DefaultEffect::Allow => Effect::Allow,
+            DefaultEffect::Deny => Effect::Deny,
+            DefaultEffect::Prompt => continue,
+        };
+        // A project may not widen a default, so `build_permissions` ignores a
+        // project `default = "allow"` and the viewer must not promise it.
+        if origin == RuleOrigin::Project && effect == Effect::Allow {
+            continue;
+        }
+        rules.push(PermissionRule {
+            tool: tool.clone(),
+            scope: None,
+            effect,
+        });
+    }
+    push_rules(&mut rules, &perms.tools, Effect::Deny);
+    push_rules(&mut rules, &perms.tools, Effect::Allow);
+    views.extend(
+        rules
+            .into_iter()
+            .map(|rule| ConfigRuleView { rule, origin }),
+    );
+}
+
+fn read_permissions_strict(path: &Path) -> Result<PermissionsFileConfig, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(PermissionsFileConfig::default());
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))
 }
 
 pub fn global_config_dir() -> Option<PathBuf> {
@@ -2642,10 +2886,7 @@ fn insert_permission_entry(
     scope: Option<&str>,
     effect: Effect,
 ) -> Result<(), String> {
-    let key = match effect {
-        Effect::Allow => "allow",
-        Effect::Deny => "deny",
-    };
+    let key = effect_key(effect);
 
     match tool_key {
         // MCP scopes are always wildcarded, so `scope` is ignored for MCP keys.
@@ -2674,6 +2915,163 @@ fn insert_permission_entry(
     Ok(())
 }
 
+fn effect_key(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Allow => "allow",
+        Effect::Deny => "deny",
+    }
+}
+
+/// Removes one saved rule from its permissions file. `Ok(false)` means nothing
+/// matched, so a stale view does not rewrite the file for nothing.
+pub fn remove_permission_rule(
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+    target: &PermissionTarget,
+) -> Result<bool, String> {
+    remove_permission_rule_with_global(tool, scope, effect, target, paths::config_dir().ok())
+}
+
+fn remove_permission_rule_with_global(
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+    target: &PermissionTarget,
+    global: Option<PathBuf>,
+) -> Result<bool, String> {
+    let _write = PERMISSION_WRITE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let path = match target {
+        PermissionTarget::Global => global
+            .ok_or_else(|| "cannot determine config directory".to_string())?
+            .join(PERMISSIONS_FILE),
+        PermissionTarget::Project(project_config) => {
+            let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
+                return Err(UNTRUSTED_PROJECT_WRITE.to_string());
+            };
+            path
+        }
+    };
+    remove_permission_rule_from_file(&path, tool, scope, effect)
+}
+
+fn remove_permission_rule_from_file(
+    path: &Path,
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+) -> Result<bool, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    if !remove_permission_entry(&mut doc, tool, scope, effect)? {
+        return Ok(false);
+    }
+    maki_storage::atomic_write(path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn remove_permission_entry(
+    doc: &mut toml_edit::DocumentMut,
+    tool_key: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+) -> Result<bool, String> {
+    let key = effect_key(effect);
+    match tool_key {
+        ToolKey::McpTool { server, tool } => {
+            let Some(server_table) = mcp_server_table(doc, server) else {
+                return Ok(false);
+            };
+            remove_scope_entry(server_table, key, tool)
+        }
+        // Saved server rules use the `default` key, while a hand-written file
+        // may spell one as `allow = ["*"]`; clear both spellings.
+        ToolKey::McpServer { server } => {
+            let Some(server_table) = mcp_server_table(doc, server) else {
+                return Ok(false);
+            };
+            let mut removed = false;
+            if server_table
+                .get("default")
+                .and_then(toml_edit::Item::as_str)
+                == Some(key)
+            {
+                server_table.remove("default");
+                removed = true;
+            }
+            removed |= remove_scope_entry(server_table, key, WILDCARD_TABLE)?;
+            Ok(removed)
+        }
+        // A wildcard rule is never written by the runtime, but a hand-written
+        // `["*"]` table holds scope rules like any other tool.
+        ToolKey::Wildcard => remove_tool_entry(doc, WILDCARD_TABLE, scope, key),
+        ToolKey::Native(name) => remove_tool_entry(doc, name, scope, key),
+    }
+}
+
+fn remove_tool_entry(
+    doc: &mut toml_edit::DocumentMut,
+    name: &str,
+    scope: Option<&str>,
+    key: &str,
+) -> Result<bool, String> {
+    let Some(tool_table) = doc
+        .as_table_mut()
+        .get_mut(name)
+        .and_then(toml_edit::Item::as_table_mut)
+    else {
+        return Ok(false);
+    };
+    match scope {
+        Some(scope) => remove_scope_entry(tool_table, key, scope),
+        None => Ok(tool_table.remove(key).is_some()),
+    }
+}
+
+fn mcp_server_table<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    server: &str,
+) -> Option<&'a mut toml_edit::Table> {
+    doc.as_table_mut()
+        .get_mut("mcp")?
+        .as_table_mut()?
+        .get_mut(server)?
+        .as_table_mut()
+}
+
+fn remove_scope_entry(
+    table: &mut toml_edit::Table,
+    key: &str,
+    value: &str,
+) -> Result<bool, String> {
+    let mut removed = false;
+    let mut empty = false;
+    if let Some(item) = table.get_mut(key) {
+        if let Some(array) = item.as_array_mut() {
+            let before = array.len();
+            array.retain(|entry| entry.as_str() != Some(value));
+            removed = array.len() != before;
+            empty = array.is_empty();
+        } else if item.as_str() == Some(value) {
+            removed = true;
+            empty = true;
+        }
+    }
+    if empty {
+        table.remove(key);
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2682,6 +3080,7 @@ mod tests {
     use maki_storage::sessions::Effort;
     use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
     use std::fs;
+    use std::sync::MutexGuard;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -2695,6 +3094,33 @@ mod tests {
     const EXAMPLE_HOST: &str = "example.com";
     const PINNED_PORT: u16 = 7777;
     const OTHER_PORT: u16 = 8443;
+    const SEED_SPEC: &str = "test/seed-model";
+    const SEED_LEAVES_THE_PICK: &str = "a level the user picked beats what a config file states";
+    const MODEL_KEY_IN_ERROR: &str = "anthropic/claude-opus-4-5";
+    /// The model defaults table is process global, so the tests that install
+    /// one hold this for the length of their assertions.
+    static MODEL_DEFAULTS_LOCK: Mutex<()> = Mutex::new(());
+
+    fn install_models(models: &[(&str, ModelDefaults)]) -> MutexGuard<'static, ()> {
+        let guard = MODEL_DEFAULTS_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        install_model_settings(
+            None,
+            models
+                .iter()
+                .map(|(key, defaults)| ((*key).to_owned(), defaults.clone()))
+                .collect(),
+        );
+        guard
+    }
+
+    fn model_defaults(thinking: Option<StoredThinking>) -> ModelDefaults {
+        ModelDefaults {
+            thinking,
+            context_window: None,
+        }
+    }
 
     /// `--trust`, the grant that reads and writes no state directory.
     fn session_trusted(root: &Path) -> ProjectConfig {
@@ -2986,16 +3412,6 @@ mod tests {
         assert_eq!(provider.excluded_models, ["*/*-preview"]);
         assert!(provider.model_policy.allows("openai/gpt-5"));
         assert!(!provider.model_policy.allows("openai/gpt-5-preview"));
-    }
-
-    /// `ProviderConfig::default()` is written by hand while a config file goes
-    /// through `into_config`, and the two once disagreed on what an omitted
-    /// `max_retries` meant: five on one path, retry forever on the other.
-    #[test]
-    fn an_omitted_max_retries_is_bounded_on_every_path() {
-        let from_file = RawConfig::default().into_config(&[]).unwrap().provider;
-        assert_eq!(from_file.max_retries, DEFAULT_MAX_RETRIES);
-        assert_eq!(from_file.max_retries, ProviderConfig::default().max_retries);
     }
 
     #[test]
@@ -3398,7 +3814,7 @@ mod tests {
             workflow: defaults.1,
             thinking: defaults.2,
         }
-        .seed(&mut meta);
+        .seed(&mut meta, SEED_SPEC);
 
         (meta.fast, meta.workflow, meta.thinking)
     }
@@ -3433,6 +3849,270 @@ mod tests {
         };
         let err = raw.into_config(&[]).err().expect("expected config error");
         assert!(matches!(err, ConfigError::Thinking(_)));
+    }
+
+    #[test]
+    fn model_defaults_prefer_the_exact_spec_over_the_provider() {
+        let _guard = install_models(&[
+            (
+                "anthropic",
+                model_defaults(Some(StoredThinking::Effort {
+                    level: Effort::Medium,
+                })),
+            ),
+            (
+                MODEL_KEY_IN_ERROR,
+                ModelDefaults {
+                    thinking: Some(StoredThinking::Effort { level: Effort::Max }),
+                    context_window: Some(400_000),
+                },
+            ),
+        ]);
+        assert_eq!(
+            model_thinking_default(MODEL_KEY_IN_ERROR),
+            Some(StoredThinking::Effort { level: Effort::Max })
+        );
+        assert_eq!(
+            model_thinking_default("anthropic/claude-sonnet-4-5"),
+            Some(StoredThinking::Effort {
+                level: Effort::Medium
+            })
+        );
+        assert_eq!(
+            model_entry(MODEL_KEY_IN_ERROR).and_then(|e| e.context_window),
+            Some(400_000)
+        );
+        assert_eq!(
+            model_entry("anthropic/claude-sonnet-4-5").and_then(|e| e.context_window),
+            None
+        );
+        assert_eq!(model_thinking_default("zai/glm-4.6"), None);
+    }
+
+    /// A model entry that pins only a window leaves the level to the entry for
+    /// its provider, the way the window does in the other direction.
+    #[test]
+    fn a_model_entry_without_a_level_takes_the_provider_one() {
+        let _guard = install_models(&[
+            (
+                "anthropic",
+                model_defaults(Some(StoredThinking::Effort {
+                    level: Effort::Medium,
+                })),
+            ),
+            (
+                "anthropic/claude-haiku",
+                ModelDefaults {
+                    thinking: None,
+                    context_window: Some(200_000),
+                },
+            ),
+        ]);
+        assert_eq!(
+            model_thinking_default("anthropic/claude-haiku"),
+            Some(StoredThinking::Effort {
+                level: Effort::Medium
+            })
+        );
+        assert_eq!(
+            model_entry("anthropic/claude-haiku").and_then(|e| e.context_window),
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn a_spec_with_no_provider_matches_only_itself() {
+        let _guard = install_models(&[("glm-4.6", model_defaults(Some(StoredThinking::Off)))]);
+        assert_eq!(model_thinking_default("glm-4.6"), Some(StoredThinking::Off));
+        assert_eq!(model_thinking_default("zai/glm-4.6"), None);
+    }
+
+    #[test]
+    fn seed_lets_a_model_entry_beat_always_thinking() {
+        let _guard = install_models(&[(SEED_SPEC, model_defaults(Some(StoredThinking::Off)))]);
+        let mut meta = SessionMeta {
+            thinking: Some(StoredThinking::Adaptive),
+            ..Default::default()
+        };
+        SessionDefaults {
+            thinking: Some(StoredThinking::Effort {
+                level: Effort::High,
+            }),
+            ..Default::default()
+        }
+        .seed(&mut meta, SEED_SPEC);
+        assert_eq!(meta.thinking, Some(StoredThinking::Off));
+    }
+
+    /// A level the user picked for the session beats what a config file states,
+    /// which is what keeps a re-seed from putting an entry over a `/thinking`.
+    #[test]
+    fn seed_leaves_a_level_the_user_picked_alone() {
+        let _guard = install_models(&[(SEED_SPEC, model_defaults(Some(StoredThinking::Off)))]);
+        let mut meta = SessionMeta {
+            thinking: Some(StoredThinking::Adaptive),
+            thinking_explicit: true,
+            ..Default::default()
+        };
+        SessionDefaults {
+            thinking: Some(StoredThinking::Effort {
+                level: Effort::High,
+            }),
+            ..Default::default()
+        }
+        .seed(&mut meta, SEED_SPEC);
+        assert_eq!(
+            meta.thinking,
+            Some(StoredThinking::Adaptive),
+            "{SEED_LEAVES_THE_PICK}"
+        );
+    }
+
+    #[test]
+    fn seed_falls_back_to_always_thinking_without_a_model_entry() {
+        let _guard = install_models(&[]);
+        let mut meta = SessionMeta::default();
+        SessionDefaults {
+            thinking: Some(StoredThinking::Adaptive),
+            ..Default::default()
+        }
+        .seed(&mut meta, SEED_SPEC);
+        assert_eq!(meta.thinking, Some(StoredThinking::Adaptive));
+    }
+
+    #[test]
+    fn into_config_resolves_provider_models() {
+        let raw = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    MODEL_KEY_IN_ERROR.to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("xhigh".into())),
+                        context_window: Some(0),
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = raw.into_config(&[]).unwrap();
+        assert_eq!(
+            config.provider.model_defaults[MODEL_KEY_IN_ERROR],
+            model_defaults(Some(StoredThinking::Effort {
+                level: Effort::XHigh
+            }))
+        );
+    }
+
+    #[test]
+    fn a_bad_model_thinking_level_names_the_entry() {
+        let raw = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    MODEL_KEY_IN_ERROR.to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("fast".into())),
+                        context_window: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = raw.into_config(&[]).err().expect("expected config error");
+        assert!(matches!(err, ConfigError::ModelThinking { .. }));
+        assert!(err.to_string().contains(MODEL_KEY_IN_ERROR), "{err}");
+    }
+
+    #[test]
+    fn a_project_file_adds_its_models_beside_the_global_ones() {
+        let mut global = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "anthropic".to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("high".into())),
+                        context_window: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        global.merge(RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "zai".to_owned(),
+                    ModelFileConfig {
+                        thinking: None,
+                        context_window: Some(200_000),
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let config = global.into_config(&[]).unwrap();
+        assert_eq!(
+            config.provider.model_defaults["zai"].context_window,
+            Some(200_000)
+        );
+        assert_eq!(
+            config.provider.model_defaults["anthropic"].thinking,
+            Some(StoredThinking::Effort {
+                level: Effort::High
+            })
+        );
+    }
+
+    /// Both files setting the same key merges the fields rather than replacing
+    /// the entry, so a project that only pins a window keeps the global level.
+    #[test]
+    fn a_project_file_fills_in_the_fields_it_names_for_a_shared_key() {
+        let mut global = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "anthropic".to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("high".into())),
+                        context_window: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        global.merge(RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "anthropic".to_owned(),
+                    ModelFileConfig {
+                        thinking: None,
+                        context_window: Some(400_000),
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let config = global.into_config(&[]).unwrap();
+        let entry = &config.provider.model_defaults["anthropic"];
+        assert_eq!(
+            entry.thinking,
+            Some(StoredThinking::Effort {
+                level: Effort::High
+            })
+        );
+        assert_eq!(entry.context_window, Some(400_000));
+    }
+
+    #[test]
+    fn a_typo_inside_a_model_entry_is_rejected() {
+        let err = toml::from_str::<RawConfig>(
+            "[provider.models.anthropic]\nthinking = \"high\"\nthinkng = \"low\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("thinkng"), "{err}");
     }
 
     #[test_case("max_output_bytes",  0 ; "zero_output_bytes")]
@@ -3479,6 +4159,7 @@ mod tests {
     fn validate_rejects_invalid_sections(section: &str, field: &str, value: u64) {
         let mut config = Config {
             always_yolo: false,
+            context_window: None,
             session_defaults: SessionDefaults::default(),
             ui: UiConfig::default(),
             agent: AgentConfig::default(),
@@ -3948,6 +4629,221 @@ mod tests {
 
         let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
         assert_eq!(content.matches("cargo *").count(), 1);
+    }
+
+    #[test]
+    fn remove_permission_rule_keeps_other_entries_and_comments() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            "# keep me\n[bash]\nallow = [\n    \"cargo *\",\n    \"git *\",\n]\ndeny = [\"rm -rf *\"]\n",
+        );
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("cargo *"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(content.contains("# keep me"));
+        assert!(content.contains("git *"));
+        assert!(!content.contains("cargo *"));
+        assert!(content.contains("rm -rf *"));
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
+        assert_eq!(perms.rules.len(), 2);
+    }
+
+    #[test]
+    fn removing_a_missing_rule_leaves_the_file_alone() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("nope"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(!removed);
+        assert!(!global.join(PERMISSIONS_FILE).exists());
+    }
+
+    #[test]
+    fn remove_mcp_server_rule_clears_default_and_star() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            "[mcp.deepwiki]\ndefault = \"deny\"\nallow = [\"search\", \"*\"]\n",
+        );
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::parse("deepwiki.*").unwrap(),
+            None,
+            Effect::Deny,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(!content.contains("default"));
+        assert!(content.contains("search"));
+        assert!(content.contains("\"*\""));
+    }
+
+    #[test]
+    fn remove_permission_rule_clears_a_hand_written_wildcard() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            "[\"*\"]\nallow = [\"cargo *\", \"git *\"]\ndeny = true\n",
+        );
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::Wildcard,
+            Some("cargo *"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(!content.contains("cargo *"));
+        assert!(content.contains("git *"));
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::Wildcard,
+            None,
+            Effect::Deny,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(!content.contains("deny"));
+        assert!(content.contains("git *"));
+    }
+
+    #[test]
+    fn removing_a_project_rule_requires_trust() {
+        let dir = TempDir::new().unwrap();
+        write_project_permissions(dir.path(), "[bash]\ndeny = [\"rm -rf *\"]\n");
+        let project = untrusted_project(dir.path());
+
+        let result = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("rm -rf *"),
+            Effect::Deny,
+            &PermissionTarget::Project(project),
+            None,
+        );
+
+        assert_eq!(result, Err(UNTRUSTED_PROJECT_WRITE.to_string()));
+    }
+
+    #[test]
+    fn config_rule_views_tag_the_file_they_came_from() {
+        const ALLOW_SCOPE: &str = "git *";
+        const DENY_SCOPE: &str = "rm -rf *";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            &format!("[bash]\nallow = [\"{ALLOW_SCOPE}\"]\n"),
+        );
+        write_project_permissions(dir.path(), &format!("[bash]\ndeny = [\"{DENY_SCOPE}\"]\n"));
+
+        let views = config_rule_views_inner(Some(&global), &session_trusted(dir.path())).unwrap();
+
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().any(|v| v.origin == RuleOrigin::Global
+            && v.rule.effect == Effect::Allow
+            && v.rule.scope.as_deref() == Some(ALLOW_SCOPE)));
+        assert!(views.iter().any(|v| v.origin == RuleOrigin::Project
+            && v.rule.effect == Effect::Deny
+            && v.rule.scope.as_deref() == Some(DENY_SCOPE)));
+    }
+
+    #[test]
+    fn untrusted_project_views_hide_allow_rules() {
+        const ALLOW_SCOPE: &str = "git *";
+        const DENY_SCOPE: &str = "rm -rf *";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_project_permissions(
+            dir.path(),
+            &format!("[bash]\nallow = [\"{ALLOW_SCOPE}\"]\ndeny = [\"{DENY_SCOPE}\"]\n"),
+        );
+
+        let views = config_rule_views_inner(Some(&global), &untrusted_project(dir.path())).unwrap();
+
+        assert!(
+            views
+                .iter()
+                .all(|v| v.origin != RuleOrigin::Project || v.rule.effect == Effect::Deny)
+        );
+        assert!(
+            views
+                .iter()
+                .any(|v| v.rule.scope.as_deref() == Some(DENY_SCOPE))
+        );
+    }
+
+    /// A project may not widen a default, so `build_permissions` drops a
+    /// project `default = "allow"` and the viewer must not promise it either.
+    #[test]
+    fn views_leave_out_rules_maki_does_not_enforce() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "[mcp.deepwiki]\ndefault = \"allow\"\n");
+        write_project_permissions(dir.path(), "[mcp.github]\ndefault = \"allow\"\n");
+        let project = session_trusted(dir.path());
+
+        let views = config_rule_views_inner(Some(&global), &project).unwrap();
+        let enforced = build_permissions(
+            read_permissions_strict(&global.join(PERMISSIONS_FILE)).unwrap(),
+            read_permissions_strict(&project.project_file(GatedFile::Permissions)).unwrap(),
+        );
+
+        assert!(views.iter().any(|v| v.origin == RuleOrigin::Global));
+        assert!(!views.iter().any(|v| v.origin == RuleOrigin::Project));
+        assert!(
+            enforced
+                .tool_defaults
+                .contains_key(&ToolKey::parse("deepwiki.*").unwrap())
+        );
+        assert!(
+            !enforced
+                .tool_defaults
+                .contains_key(&ToolKey::parse("github.*").unwrap())
+        );
+    }
+
+    #[test]
+    fn config_rule_views_report_a_broken_file() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "[bash\nallow = [\"git *\"]\n");
+
+        let result = config_rule_views_inner(Some(&global), &session_trusted(dir.path()));
+
+        assert!(result.is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
 use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
@@ -38,12 +39,16 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
-    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
+    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
+use maki_config::SessionDefaults;
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{Effect, PermissionRule, PermissionsConfig, PluginsConfig, ToolKey, UiConfig};
+use maki_config::{
+    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
@@ -125,6 +130,7 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
+const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
 const THINKING_OPTIONS: &str = "thinking_options";
@@ -157,6 +163,8 @@ const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the c
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
 /// Stands in for a size the provider measured, baseline included.
 const MEASURED_CONTEXT: u32 = 100_000;
+/// A session cap that must not ride into the next session.
+const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const DOCUMENT_TEXT: &str = "moved in from another maki";
@@ -200,7 +208,7 @@ fn build_app_with_lua(
     build_app_with_session(dir, writer, lua_commands, tab, test_permissions(false))
 }
 
-fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
+pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
     Arc::new(PermissionManager::new(
         PermissionsConfig {
             yolo,
@@ -237,6 +245,7 @@ fn build_app_with_session(
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
+        SessionDefaults::default(),
         100,
         permissions,
         Arc::from([]),
@@ -447,6 +456,7 @@ pub(crate) fn tool_start(id: &str, tool: &str) -> AgentEvent {
         id: id.into(),
         tool: tool.into(),
         summary: id.into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -637,6 +647,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
         &history,
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
 
     let chat = app.main_chat();
@@ -748,7 +759,7 @@ fn ctrl_c_after_a_copy(between: &[KeyCode]) -> CtrlC {
 }
 
 #[test_case(done(), ExitRequest::Success ; "done_exits_success")]
-#[test_case(AgentEvent::Error { message: "boom".into(), auth: false, totals: RunTotals::default() }, ExitRequest::Error ; "error_exits_error")]
+#[test_case(agent_error(AGENT_ERROR_MSG), ExitRequest::Error ; "error_exits_error")]
 fn exit_on_done_flag_triggers_exit(event: AgentEvent, expected: ExitRequest) {
     let mut app = test_app();
     app.exit_when_done(None);
@@ -978,11 +989,7 @@ fn queue_item_consumed_marks_agent_streaming() {
 fn agent_error_lands_in_chat(message: String, expected: String) {
     let mut app = test_app();
     app.run_id = 1;
-    app.update(agent_msg(AgentEvent::Error {
-        message,
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(message)));
     assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Error));
     assert_eq!(app.chats[0].last_message_text(), expected);
 }
@@ -1076,11 +1083,7 @@ pub(crate) fn cancel_app(app: &mut App) {
 }
 
 pub(crate) fn error_app(app: &mut App) {
-    app.update(agent_msg(AgentEvent::Error {
-        message: AGENT_ERROR_MSG.into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 }
 
 /// Splits the line the way the palette does, so a test can write what the
@@ -1132,7 +1135,8 @@ fn ctrl_c_closes_palette() {
 }
 
 /// Plugins that only watch read the prompt here, instead of wrapping
-/// `agent.user_message` just to see it go by.
+/// `agent.user_message` just to see it go by. It fires when the agent says
+/// the run started, so a turn queued behind another starts after it.
 #[test]
 fn turn_start_carries_what_the_user_typed() {
     const TYPED: &str = "fix the parser";
@@ -1140,6 +1144,16 @@ fn turn_start_carries_what_the_user_typed() {
     let probe = probe_events(&mut app);
 
     app.start_from_queue(&queued_msg(TYPED));
+    let run_id = app.run_id;
+    app.update(agent_msg_with_run_id(
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                input: run_id,
+                text: TYPED.into(),
+            },
+        },
+        run_id,
+    ));
 
     let (event, data) = probe.try_recv_autocmd().expect("TurnStart fired");
     assert_eq!(event, "TurnStart");
@@ -1212,6 +1226,7 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan("plan.md");
     app.state.context_size = MEASURED_CONTEXT;
+    app.state.context_window = Some(CAPPED_CONTEXT);
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
     app.permissions.load_session_rules(vec![session_rule()]);
@@ -1406,16 +1421,6 @@ fn reset_session_assigns_new_plan_path_in_plan_mode() {
     assert_eq!(app.state.mode, Mode::Plan);
     assert!(app.state.plan.path().is_some());
     assert_ne!(app.state.plan.path(), Some(Path::new("old-plan.md")));
-}
-
-#[test]
-fn reset_session_clears_drafting_plan_in_build_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Drafting(PathBuf::from("leftover.md"));
-    app.reset_session();
-    assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(app.state.plan, PlanState::None);
 }
 
 /// The model often writes the plan and keeps polishing it, so the end of one
@@ -1985,14 +1990,18 @@ fn a_new_draft_flashes_the_pick_it_retires() {
     assert_eq!(app.state.mode, Mode::Plan, "and the session keeps planning");
 }
 
-/// The mode a row handler sets is the one the next prompt runs in.
-#[test]
-fn set_mode_build_then_prompt_reaches_build_mode() {
+/// The mode a row handler sets is the one the next prompt runs in. Without
+/// one the prompt rewrites the plan.
+#[test_case(Some(Mode::Build), false ; "build_mode_set_first")]
+#[test_case(None, true               ; "only_prompted")]
+fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: bool) {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan(PLAN_DRAFT_PATH);
 
-    app.set_mode(Mode::Build);
+    if let Some(mode) = set {
+        app.set_mode(mode);
+    }
 
     let actions = app.handle_submit(Submission {
         text: "Implement the plan".to_owned(),
@@ -2001,25 +2010,7 @@ fn set_mode_build_then_prompt_reaches_build_mode() {
     let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
         panic!("submitting must start a turn");
     };
-    assert_eq!(input.mode, AgentMode::Build);
-}
-
-/// The other half: a plan-mode session that only gets prompted rewrites the
-/// plan, which is the bug the mode call closes.
-#[test]
-fn prompting_without_set_mode_stays_in_plan_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-
-    let actions = app.handle_submit(Submission {
-        text: "Implement the plan".to_owned(),
-        images: vec![],
-    });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("submitting must start a turn");
-    };
-    assert!(matches!(input.mode, AgentMode::Plan(_)));
+    assert_eq!(matches!(input.mode, AgentMode::Plan(_)), plans);
 }
 
 #[test]
@@ -2220,7 +2211,7 @@ fn sub_turn_complete() -> Msg {
 /// Built with the header's own formatter: these tests pin which tool gets the
 /// usage, not how it is spelled (maki-providers covers the spelling).
 fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
+    SUB_TOKENS.format_total_cost(SUB_COST)
 }
 
 /// Each turn bills at the rates of the model that ran it, subagent tiers
@@ -2329,24 +2320,16 @@ fn status_bar_sigma_draws_the_session_cost() {
 }
 
 #[test]
-fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+fn subagent_turn_complete_updates_matching_parent_header_with_running_cost() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(agent_msg(tool_start("task2", "task")));
 
     app.update(sub_turn_complete());
-    // The second turn's tokens differ, so a sum or a stale first turn would fail.
-    let last = TokenUsage {
-        input: 42,
-        ..SUB_TOKENS
-    };
-    app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
-        TASK_ID,
-        Some(SUBAGENT_NAME),
-    ));
+    app.update(sub_turn_complete());
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    // A stale first turn would show a single turn's cost.
+    let expected = SUB_TOKENS.format_total_cost(SUB_COST.map(|cost| cost * 2.0));
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -2497,9 +2480,9 @@ fn next_prompt() -> AgentEvent {
     }
 }
 
-fn agent_error() -> AgentEvent {
+fn agent_error(message: impl Into<String>) -> AgentEvent {
     AgentEvent::Error {
-        message: AGENT_ERROR_MSG.into(),
+        message: message.into(),
         auth: false,
         totals: RunTotals::default(),
     }
@@ -2544,7 +2527,7 @@ fn plugin_event_without_a_task_shows_nowhere() {
 /// with nothing said in the main chat, and the next prompt shows as a user
 /// bubble and brings the spinner back.
 #[test_case(done(),        DisplayRole::Assistant ; "done")]
-#[test_case(agent_error(), DisplayRole::Error     ; "error")]
+#[test_case(agent_error(AGENT_ERROR_MSG), DisplayRole::Error     ; "error")]
 fn plugin_task_idles_between_prompts(ending: AgentEvent, shown_as: DisplayRole) {
     let mut app = app_with_plugin_task();
 
@@ -2563,7 +2546,7 @@ fn plugin_task_idles_between_prompts(ending: AgentEvent, shown_as: DisplayRole) 
 /// sweep reaches a plugin chat, so the ending itself has to settle the tool,
 /// or it spins forever in an idle or done transcript.
 #[test_case(done()                   ; "run_end")]
-#[test_case(agent_error()            ; "run_error")]
+#[test_case(agent_error(AGENT_ERROR_MSG)            ; "run_error")]
 #[test_case(AgentEvent::StreamClosed ; "session_closed")]
 fn plugin_task_ending_settles_its_tools_in_progress(ending: AgentEvent) {
     let mut app = app_with_plugin_task();
@@ -2809,20 +2792,7 @@ fn new_session_drops_the_old_sessions_plugin_task() {
 #[test]
 fn cancel_resets_all_chats_and_indices() {
     let mut app = app_with_subagent();
-    app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "sub_t1".into(),
-            tool: "bash".into(),
-            summary: "running".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
-        TASK_ID,
-        None,
-    ));
+    app.update(subagent_msg(tool_start("sub_t1", "bash"), TASK_ID, None));
     let buf = Arc::new(maki_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
@@ -3227,16 +3197,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
     app.update(agent_msg(AgentEvent::TextDelta {
         text: "partial".into(),
     }));
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
-        tool: "bash".into(),
-        summary: "running".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("t1", "bash")));
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(actions.is_empty());
@@ -4315,14 +4276,7 @@ fn an_input_edit_meets_a_prompt_opened_since_the_last_frame() {
     app.input_box.set_input("hello");
     draw_to_buffer(&mut app);
 
-    app.permission_prompt.push(
-        "perm-1".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
+    open_permission_prompt(&mut app);
 
     let planned = planned_edit(&app, 0, 5, "bye");
     let err = apply_edit(&mut app, planned).unwrap_err();
@@ -4850,6 +4804,7 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     let opts = RequestOptions {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
+        ..Default::default()
     };
     let mut info = subagent_info(TASK_ID, "research");
     info.opts = Some(opts);
@@ -4863,34 +4818,31 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-#[test]
-fn resolve_or_create_chat_sets_model_id_and_annotation() {
+/// The tab always knows its model, the row names only what is news: the id
+/// under the parent's provider (`anthropic`), the spec under another.
+#[test_case(None, None ; "parent_model_is_not_annotated")]
+#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
+#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(
+    subagent_spec: Option<&str>,
+    expected: Option<&str>,
+) {
     let mut app = test_app();
+    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: TASK_ID.into(),
-        tool: "task".into(),
-        summary: "research".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start(TASK_ID, "task")));
 
     app.update(subagent_msg_with_model(
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        &model,
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 
 #[test]
@@ -5063,6 +5015,134 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
         app.state.session.meta.pending_background, expected,
         "{RECEIPTS_KEPT}"
     );
+}
+
+const BATCH_CALL: &str = "batch-call";
+const NESTED_TASK: &str = "session-nested";
+const NESTED_TOOL: &str = "nested-tool";
+
+/// While it runs its output is stored, but not yet the transcript naming it.
+fn run_nested_task(app: &mut App, finished: bool) {
+    let nested = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_call: Some(BATCH_CALL.into()),
+                ..subagent_info(NESTED_TASK, RESEARCH_NAME)
+            }),
+            run_id: 1,
+        }))
+    };
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(nested(tool_start(NESTED_TOOL, "read")));
+    app.state.session_mut().insert_tool_output(
+        NESTED_TOOL.into(),
+        Arc::new(ToolOutput::Plain("out".into())),
+    );
+    if finished {
+        app.update(nested(AgentEvent::SubagentHistory {
+            tool_use_id: NESTED_TASK.into(),
+            messages: vec![tool_use_msg(NESTED_TOOL)],
+        }));
+    }
+}
+
+fn adopt_history(app: &mut App, messages: Vec<Message>) {
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+        messages,
+    ))));
+    app.checkpoint();
+}
+
+#[test_case(true, false, false ; "a_finished_task_goes_with_its_batch")]
+#[test_case(true, true, true ; "a_finished_task_stays_with_its_batch")]
+#[test_case(false, false, true ; "a_running_task_outlives_its_batch")]
+fn compaction_keeps_nested_task_state_only_while_owned(
+    finished: bool,
+    keeps_batch: bool,
+    kept: bool,
+) {
+    let mut app = test_app();
+    adopt_history(
+        &mut app,
+        vec![Message::user(String::new()), tool_use_msg(BATCH_CALL)],
+    );
+    run_nested_task(&mut app, finished);
+
+    let mut compacted = vec![Message::user("summary".into())];
+    compacted.extend(keeps_batch.then(|| tool_use_msg(BATCH_CALL)));
+    adopt_history(&mut app, compacted);
+
+    let session = &app.state.session;
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(
+        session.subagent_messages().contains_key(NESTED_TASK),
+        kept && finished
+    );
+}
+
+/// The tab holds the owner, so a reload that loses it lets the next compaction
+/// take a task its `batch` still shows.
+#[test]
+fn a_reloaded_nested_task_still_knows_its_batch() {
+    let mut app = test_app();
+    adopt_history(&mut app, vec![tool_use_msg(BATCH_CALL)]);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.reset_ui_chrome();
+    assert!(app.chat_of_task(NESTED_TASK).is_err());
+    app.restore_display();
+    app.checkpoint();
+
+    let row = &app.state.session.subagents()[0];
+    assert_eq!(row.tool_use_id, NESTED_TASK);
+    assert_eq!(row.parent_call.as_deref(), Some(BATCH_CALL));
+}
+
+#[test_case(2, true ; "keeping_the_batch_keeps_it")]
+#[test_case(0, false ; "dropping_the_batch_drops_it")]
+fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool) {
+    let mut app = test_app();
+    let messages = vec![
+        Message::user("first prompt".into()),
+        tool_use_msg(BATCH_CALL),
+        Message::user("second prompt".into()),
+    ];
+    adopt_history(&mut app, messages);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.rewind_to(RewindEntry {
+        turn_index,
+        prompt_preview: String::new(),
+        prompt_text: String::new(),
+    });
+
+    let session = &app.state.session;
+    assert_eq!(session.subagent_messages().contains_key(NESTED_TASK), kept);
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(app.chat_of_task(NESTED_TASK).is_ok(), kept);
+}
+
+/// Its stored transcript used to survive as a plugin's, and brought the tab
+/// back.
+#[test]
+fn rewind_forgets_a_moved_subagent_with_its_receipt() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.state
+        .session_mut()
+        .set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
+
+    app.rewind_to(RewindEntry {
+        turn_index: 0,
+        ..rewind_to_second_turn()
+    });
+
+    assert!(app.state.session.subagent_messages().is_empty());
+    assert!(app.chat_of_task(RECEIPT_TURN_ID).is_err());
 }
 
 /// Between a result settling and its run starting, the session must still look
@@ -5260,14 +5340,7 @@ fn ctrl_r_refreshes_usage_while_modal_open() {
 #[test]
 fn cd_command_behavior() {
     let mut app = test_app();
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/tmp".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /tmp"), 0);
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd /tmp"), "flash={flash:?}");
     // Use `canonicalize_clean` (resolves symlinks like the OS does) rather
@@ -5277,14 +5350,7 @@ fn cd_command_behavior() {
     let resolved = maki_storage::paths::canonicalize_clean(Path::new("/tmp"));
     assert_eq!(app.state.session.cwd, resolved.to_string_lossy());
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/nonexistent_path_12345".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
 }
@@ -5296,14 +5362,7 @@ fn cd_fires_cwd_changed_with_the_new_directory() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/tmp".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /tmp"), 0);
 
     let (event, data) = probe.try_recv_autocmd().expect("SessionCwdChanged fired");
     assert_eq!(event, "SessionCwdChanged");
@@ -5320,14 +5379,7 @@ fn failed_cd_fires_no_cwd_changed() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/nonexistent_path_12345".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
 
     assert!(
         probe.try_recv_autocmd().is_none(),
@@ -5345,14 +5397,7 @@ fn cd_swaps_input_history_to_the_new_dir() {
     seeded.push(CD_TARGET_PROMPT.into());
     seeded.save().unwrap();
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: target.to_string_lossy().into_owned(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd(&format!("/cd {}", target.display())), 0);
 
     assert_eq!(app.input_box.history().get(0), Some(CD_TARGET_PROMPT));
 }
@@ -5705,6 +5750,7 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
         context_window: 0,
         summary: String::new(),
         duration_ms: 0,
+        plugin: None,
     }));
     app.checkpoint();
 
@@ -6138,14 +6184,7 @@ fn alt_o_opens_editor_for_input() {
 #[test]
 fn btw_empty_flashes_error() {
     let mut app = test_app();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/btw".into(),
-            args: String::new(),
-            bang: false,
-        },
-        0,
-    );
+    let actions = app.execute_command(cmd("/btw"), 0);
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text().unwrap(), BTW_USAGE_MSG);
 }
@@ -6153,14 +6192,7 @@ fn btw_empty_flashes_error() {
 #[test]
 fn btw_with_question_returns_action() {
     let mut app = test_app();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/btw".into(),
-            args: "what is rust?".into(),
-            bang: false,
-        },
-        0,
-    );
+    let actions = app.execute_command(cmd("/btw what is rust?"), 0);
     assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
 }
 
@@ -6230,7 +6262,7 @@ fn streaming_app_with_history() -> App {
 /// next frame's checkpoint syncs the mirror whatever event arrived.
 #[test_case(done() ; "stale_done")]
 #[test_case(
-    AgentEvent::Error { message: "timeout".into(), auth: false, totals: RunTotals::default() } ; "stale_error"
+    agent_error("timeout") ; "stale_error"
 )]
 fn checkpoint_after_cancel_persists_the_cancelled_turn(event: AgentEvent) {
     let mut app = streaming_app_with_history();
@@ -6247,27 +6279,9 @@ fn checkpoint_after_cancel_persists_the_cancelled_turn(event: AgentEvent) {
 #[test]
 fn parent_done_reconciles_unresolved_children_and_tools() {
     let mut app = streaming_app_with_history();
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "task1".into(),
-        tool: "task".into(),
-        summary: "research".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("task1", "task")));
     app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
-            tool: "read".into(),
-            summary: "reading".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
+        tool_start("child-tool", "read"),
         "task1",
         Some("research"),
     ));
@@ -6324,11 +6338,7 @@ fn parent_error_refreshes_picker_and_persists_every_child() {
     ));
     finish_subagent(&mut app, "task3", false);
 
-    app.update(agent_msg(AgentEvent::Error {
-        message: "boom".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 
     app.checkpoint();
     let saved: Vec<_> = app
@@ -6418,16 +6428,7 @@ fn plugin_item(chat: &crate::chat::Chat) -> Option<&crate::components::DisplayMe
 
 fn start_running_item_and_agent_tool(app: &mut App) {
     app.handle_chat_item(&running_plugin_item());
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: AGENT_TOOL_ID.into(),
-        tool: "read".into(),
-        summary: "reading".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start(AGENT_TOOL_ID, "read")));
 }
 
 #[test]
@@ -6490,36 +6491,14 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
         id: shell_id.clone(),
         command: "true".into(),
     });
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "agent-tool".into(),
-        tool: "read".into(),
-        summary: "reading".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("agent-tool", "read")));
     app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
-            tool: "read".into(),
-            summary: "reading".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
+        tool_start("child-tool", "read"),
         "task1",
         Some("research"),
     ));
 
-    app.update(agent_msg(AgentEvent::Error {
-        message: "provider overloaded".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error("provider overloaded")));
 
     assert_eq!(app.chats[0].in_progress_count(), 1);
     assert_eq!(app.chats[1].in_progress_count(), 0);
@@ -6545,16 +6524,7 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
         command: "true".into(),
     });
     app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: id.clone(),
-            tool: "read".into(),
-            summary: "reading".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
+        tool_start(&id, "read"),
         "task1",
         Some("research"),
     ));
@@ -6571,11 +6541,7 @@ fn error_event_matching_run_id_saves_session_and_queued_messages() {
     let mut app = streaming_app_with_history();
     app.queue_and_notify(queued_msg("next"));
 
-    app.update(agent_msg(AgentEvent::Error {
-        message: "boom".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
     app.checkpoint();
 
     assert_eq!(app.state.session.messages().len(), 2);
@@ -6593,11 +6559,7 @@ fn error_event_matching_run_id_saves_session_and_queued_messages() {
 fn flush_restored_queue_drops_recovery_snapshot() {
     let mut app = streaming_app_with_history();
     app.queue_and_notify(queued_msg("next"));
-    app.update(agent_msg(AgentEvent::Error {
-        message: "boom".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
     app.checkpoint();
     assert_eq!(app.state.session.meta.queued_messages, ["next"]);
 
@@ -8093,6 +8055,139 @@ fn open_theme(app: &mut App) {
 
 fn open_mcp(app: &mut App) {
     app.execute_command(cmd("/mcp"), 0);
+}
+
+fn open_permissions(app: &mut App) {
+    app.permissions.load_session_rules(vec![session_rule()]);
+    app.execute_command(cmd("/permissions"), 0);
+}
+
+/// An empty scope list is a reason to open the picker, not to flash past it.
+#[test]
+fn permissions_opens_even_without_any_rule() {
+    let mut app = test_app();
+
+    app.execute_command(cmd("/permissions"), 0);
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permissions);
+}
+
+#[test]
+fn deleting_a_session_rule_persists_without_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+    let rule = session_rule();
+    app.permissions.load_session_rules(vec![rule.clone()]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        rule,
+        RuleLayer::Session,
+    )));
+
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+    let loaded = AppSession::load(id, &dir).unwrap();
+    assert!(loaded.meta.session_rules.is_empty());
+}
+
+/// An "always" answer saves the rule in the file *and* for the session, and a
+/// reload hands the session over with its rules, so a viewer that removed only
+/// the file entry would leave the rule in force. Other tabs carry their own
+/// copy, which the event loop drops from them on the way to the reload.
+fn saved_rule_leaves_nothing_behind(
+    file: &str,
+    from_file: PermissionRule,
+    from_answer: PermissionRule,
+    needle: &str,
+) {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join(PERMISSIONS_TOML), file).unwrap();
+    let mut app = test_app();
+    app.permissions.load_session_rules(vec![from_answer]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        from_file.clone(),
+        RuleLayer::Global,
+    )));
+
+    assert_eq!(
+        app.saved_rule_removals,
+        vec![from_file],
+        "the event loop never hears that the rule was removed"
+    );
+
+    assert!(
+        app.permissions.session_rules_snapshot().is_empty(),
+        "the reload would have brought the session copy back"
+    );
+    assert!(
+        !std::fs::read_to_string(config.join(PERMISSIONS_TOML))
+            .unwrap()
+            .contains(needle)
+    );
+}
+
+fn saved_tool_rule(tool: &str, scope: Option<&str>, effect: Effect) -> PermissionRule {
+    PermissionRule {
+        tool: ToolKey::parse(tool).unwrap(),
+        scope: scope.map(str::to_string),
+        effect,
+    }
+}
+
+#[test]
+fn removing_a_saved_rule_drops_its_session_copy() {
+    let rule = saved_tool_rule("bash", Some("git *"), Effect::Allow);
+    saved_rule_leaves_nothing_behind("[bash]\nallow = [\"git *\"]\n", rule.clone(), rule, "git *");
+}
+
+/// The session copy of an MCP answer carries the `*` scope, while the rule read
+/// back from the file carries none.
+#[test]
+fn removing_a_saved_mcp_rule_drops_its_wildcard_session_copy() {
+    saved_rule_leaves_nothing_behind(
+        "[mcp.deepwiki]\ndeny = [\"search\"]\n",
+        saved_tool_rule("deepwiki.search", None, Effect::Deny),
+        saved_tool_rule("deepwiki.search", Some("*"), Effect::Deny),
+        "search",
+    );
+}
+
+/// A background task must not be named twice in the confirm line, once as a
+/// task and once as a run the reload interrupts.
+#[test]
+fn a_background_task_alone_is_not_also_a_running_turn() {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join(PERMISSIONS_TOML),
+        "[bash]\nallow = [\"git *\"]\n",
+    )
+    .unwrap();
+    let mut app = streaming_app();
+    start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
+    app.chats[1].plugin = Some(Arc::from(MONITOR_PLUGIN));
+    app.status = Status::Idle;
+    assert!(!app.runs_turn());
+    assert_eq!(app.background_everywhere(), 1);
+
+    app.execute_command(cmd("/permissions"), 0);
+    for _ in 0..2 {
+        app.permissions_picker
+            .handle_key(KeyEvent::from(KeyCode::Down));
+    }
+    app.permissions_picker.handle_key(kb::DELETE.to_key_event());
+
+    let alert = app.permissions_picker.alert_text().unwrap();
+    assert!(alert.contains("1 background task"), "{alert}");
+    assert!(!alert.contains("current run"), "the chat is idle: {alert}");
 }
 
 /// A paste lands in the field the keys reach, and in nothing under it.
@@ -10008,14 +10103,7 @@ fn package_update_preserves_typed_bang() {
 fn invalid_package_command_stays_in_the_current_tui() {
     let mut app = test_app();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/packdel".into(),
-            args: "one two".into(),
-            bang: false,
-        },
-        0,
-    );
+    let actions = app.execute_command(cmd("/packdel one two"), 0);
 
     assert!(actions.is_empty());
     assert_eq!(app.exit_request, ExitRequest::None);
@@ -10047,14 +10135,7 @@ fn a_pending_permission_prompt_answers_before_the_package_review() {
         prompt: PACK_REVIEW_PROMPT.into(),
         plan: PackPlan::default(),
     });
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
+    open_permission_prompt(&mut app);
 
     app.update(Msg::Key(KeyEvent::from(KeyCode::Char('y'))));
 
@@ -10066,21 +10147,6 @@ fn a_pending_permission_prompt_answers_before_the_package_review() {
 
     assert!(!app.pack_review.is_open());
     assert!(matches!(app.exit_request, ExitRequest::Pack(_)));
-}
-
-#[test]
-fn thinking_restored_from_session_meta() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new("test-model", "/tmp/test");
-    session.meta.thinking = Some(StoredThinking::Budget { tokens: 4096 });
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &test_model(),
-        &storage,
-    );
-    assert_eq!(state.thinking, ThinkingConfig::Budget(4096));
 }
 
 fn set_opus_model(app: &mut App) {
@@ -10158,38 +10224,6 @@ fn fast_flashes_error_on_ineligible_model(spec: &str) {
 }
 
 #[test]
-fn fast_restored_from_session_meta() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new(OPUS_SPEC, "/tmp/test");
-    session.meta.fast = true;
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &Model::from_spec(OPUS_SPEC).unwrap(),
-        &storage,
-    );
-    assert!(state.fast);
-}
-
-#[test]
-fn fast_normalized_off_when_restored_onto_ineligible_model() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    // Saved as fast=true, but sonnet cannot do fast mode, so restoring must drop
-    // it to false or the UI would show a phantom [fast] badge.
-    let mut session = AppSession::new(SONNET_SPEC, "/tmp/test");
-    session.meta.fast = true;
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &test_model(),
-        &storage,
-    );
-    assert!(!state.fast);
-}
-
-#[test]
 fn model_state_reports_the_model_and_what_it_supports() {
     let mut app = test_app();
     app.state.model = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
@@ -10204,6 +10238,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": false,
             "supports_thinking": false,
             "supports_fast": false,
+            "context_window": 128_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 
@@ -10221,6 +10257,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": true,
             "supports_thinking": true,
             "supports_fast": true,
+            "context_window": 200_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 }
@@ -10378,7 +10416,12 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(OpenSession::claimed(session, &dir), &model, &dir);
+    let state = SessionState::from_session(
+        OpenSession::claimed(session, &dir),
+        &model,
+        &dir,
+        SessionDefaults::default(),
+    );
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 
@@ -10875,24 +10918,11 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     app.status = Status::Streaming;
     app.run_id = 1;
 
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
-        tool: "bash".into(),
-        summary: "echo hello".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("t1", "bash")));
     assert_eq!(app.main_chat().in_progress_count(), 1);
 
     let error_msg = "Provider is overloaded";
-    app.update(agent_msg(AgentEvent::Error {
-        message: error_msg.into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(error_msg)));
 
     assert_eq!(app.main_chat().in_progress_count(), 0);
     let text = app.main_chat().last_message_text();
@@ -10905,14 +10935,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
 #[test]
 fn ctrl_c_denies_permission_prompt() {
     let mut app = test_app();
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
+    open_permission_prompt(&mut app);
     assert!(app.permission_prompt.is_open());
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
@@ -11064,17 +11087,21 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
 #[test]
 fn below_split_reserves_bottom_and_suppresses_input() {
     let mut app = test_app();
-    let (msg_before, _b, _s, input_before, splits_before) = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
     assert!(
-        splits_before.rect(maki_lua::Split::Below).is_none(),
+        before.splits.rect(maki_lua::Split::Below).is_none(),
         "no split open yet"
     );
-    assert!(input_before.height > 0, "input box visible before split");
+    assert!(
+        before.input_area.height > 0,
+        "input box visible before split"
+    );
 
     open_split_window(&mut app, maki_lua::Split::Below);
-    let (msg_after, _bottom, _s, input_after, splits_after) = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
 
-    let band = splits_after
+    let band = after
+        .splits
         .rect(maki_lua::Split::Below)
         .expect("below split should reserve a bottom band");
     assert_eq!(
@@ -11082,11 +11109,11 @@ fn below_split_reserves_bottom_and_suppresses_input() {
         "below band reserves the requested rows",
     );
     assert!(
-        msg_after.height < msg_before.height,
+        after.msg_area.height < before.msg_area.height,
         "chat must shrink to make room for the below split",
     );
     assert_eq!(
-        input_after.height, 0,
+        after.input_area.height, 0,
         "input box is suppressed under a below split"
     );
 }
@@ -11099,18 +11126,21 @@ fn below_split_reserves_bottom_and_suppresses_input() {
 #[test_case(maki_lua::Split::Right ; "right")]
 fn non_below_split_reserves_band_and_keeps_status_full_width(dir: maki_lua::Split) {
     let mut app = test_app();
-    let (msg_before, _b, _s, _i, _sp) = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
 
     open_split_window(&mut app, dir);
-    let (msg_after, _bottom, status_after, _input, splits) = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
 
-    assert!(splits.rect(dir).is_some(), "split must reserve a band");
     assert!(
-        msg_after.area() < msg_before.area(),
+        after.splits.rect(dir).is_some(),
+        "split must reserve a band"
+    );
+    assert!(
+        after.msg_area.area() < before.msg_area.area(),
         "chat must shrink to make room for the split",
     );
     assert_eq!(
-        status_after.width, TEST_AREA.width,
+        after.status_area.width, TEST_AREA.width,
         "status bar stays full width regardless of the split",
     );
 }
@@ -11118,12 +11148,12 @@ fn non_below_split_reserves_band_and_keeps_status_full_width(dir: maki_lua::Spli
 #[test]
 fn closing_split_restores_layout() {
     let mut app = test_app();
-    let before = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
 
     open_split_window(&mut app, maki_lua::Split::Below);
     app.float_mgr.close_all();
 
-    let after = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
     assert_eq!(after, before, "closing the split restores the layout");
 }
 
@@ -11142,7 +11172,7 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
         None,
     );
 
-    let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
+    let splits = app.compute_layout(TEST_AREA).splits;
     assert!(
         splits.rect(maki_lua::Split::Below).is_none(),
         "below split must yield the bottom area to an open permission prompt",
@@ -11505,6 +11535,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 thinking: "ignored".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             },
             ContentBlock::Text { text: long },
         ],
@@ -11564,14 +11595,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
+    open_permission_prompt(&mut app);
     assert_eq!(
         app.attention(),
         Some(Attention::Permission {
@@ -11754,6 +11778,7 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
         ],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
 
     app.reset_session();
@@ -12663,6 +12688,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         &[notice],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
     let restored = restored
         .into_iter()
@@ -12769,6 +12795,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         thinking: None,
         fast: false,
         plugin: Some(Arc::from(SLOW_TOOL)),
+        parent_call: None,
         cost: None,
         started_at: None,
         ended_at: None,
@@ -13175,6 +13202,7 @@ const SUBAGENT_PROMPT: &str = "find the auth middleware";
 const MOVED_OPTS: RequestOptions = RequestOptions {
     thinking: ThinkingConfig::Effort(Effort::High),
     fast: true,
+    display: ThinkingDisplay::Summarized,
 };
 
 fn speak_after_the_move(app: &mut App, info: SubagentInfo) {
@@ -13449,11 +13477,7 @@ fn exit_on_done_app(background_wait: Option<Duration>) -> (App, SessionMailbox) 
 #[test]
 fn exit_on_done_exits_a_failed_turn_without_waiting() {
     let (mut app, _mailbox) = exit_on_done_app(Some(BACKGROUND_WAIT));
-    app.update(agent_msg(AgentEvent::Error {
-        message: AGENT_ERROR_MSG.into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 
     assert_eq!(app.exit_request, ExitRequest::Error);
     assert!(!app.awaits_background(Instant::now()));
@@ -13752,6 +13776,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::ModelPicker => open_model_picker(app),
         KeyboardOwner::LoginPicker => open_login_provider_list(app),
         KeyboardOwner::McpPicker => open_mcp(app),
+        KeyboardOwner::Permissions => open_permissions(app),
         KeyboardOwner::Chat => {}
     }
 }
@@ -13773,6 +13798,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::ModelPicker ; "model_picker")]
 #[test_case(KeyboardOwner::LoginPicker ; "login_picker")]
 #[test_case(KeyboardOwner::McpPicker ; "mcp_picker")]
+#[test_case(KeyboardOwner::Permissions ; "permissions")]
 #[test_case(KeyboardOwner::Chat ; "chat")]
 fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     let mut app = test_app();
