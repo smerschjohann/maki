@@ -37,6 +37,9 @@ pub(crate) struct NotifyHandler(Option<(Arc<str>, RegistryKey)>);
 /// self-dismissing toast needs. For repeating work, use a
 /// `maki.async.sleep` loop inside `maki.async.spawn`.
 ///
+/// A callback that comes due while maki is still starting waits for the UI
+/// to come up, so it can ask the UI things. Without a UI it does not wait.
+///
 /// You get back a handle. Its `:stop()` cancels a callback that has not
 /// fired yet, which is how you debounce: schedule, then stop and
 /// reschedule on every new event. An error raised by the callback is
@@ -134,10 +137,7 @@ fn notify(
     level: Option<String>,
     opts: Option<Table>,
 ) -> LuaResult<()> {
-    let title = match &opts {
-        Some(t) => t.opt::<String>("title")?,
-        None => None,
-    };
+    let title: Option<String> = opts.as_ref().opt("title")?;
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
         let (_, key) = slot.0.as_ref()?;
         lua.registry_value::<Function>(key).ok()

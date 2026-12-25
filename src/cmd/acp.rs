@@ -7,7 +7,7 @@ use color_eyre::eyre::Context;
 use maki_acp::ProjectStack;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{Config, load_env_files};
+use maki_config::{Config, install_model_settings, load_env_files};
 use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -45,6 +45,10 @@ async fn load_stack(
                 .context("invalid config")?;
             cli.apply_tool_flags(&mut config.agent)?;
             config.validate()?;
+            install_model_settings(
+                config.context_window,
+                config.provider.model_defaults.clone(),
+            );
             Ok(config)
         },
     )

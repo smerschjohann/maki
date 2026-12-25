@@ -174,9 +174,9 @@ impl SubagentTasks {
             (None, AgentEvent::SubagentHistory { tool_use_id, .. }) => {
                 messages.after = self.end_where(|task| task.id == *tool_use_id);
             }
-            // A subagent under a moved call sends its transcript to a chat that
-            // headless mode never reads. The next result is the first moment
-            // we can tell it is over.
+            // A subagent that ended with no transcript for us, like a session
+            // that never closed. The next result is the first moment we can
+            // tell it is over.
             (None, AgentEvent::Done { .. } | AgentEvent::Error { .. }) => {
                 messages.before = self.end_where(|task| task.control.ended().is_some());
             }
@@ -401,7 +401,7 @@ mod tests {
         assert!(answered.before.is_empty(), "{ONCE}");
         assert!(answered.after.is_empty());
 
-        control.report(Ok(ANSWER.into()));
+        control.report(Ok(ANSWER.into()), None);
         let [(NOTIFICATION, ended)] = &wire(tasks.observe(&closed(TASK_ID)).after)[..] else {
             panic!("a closed transcript ends the task");
         };
@@ -470,7 +470,7 @@ mod tests {
             control.end(reason);
         }
         if let Some(result) = result {
-            control.report(result);
+            control.report(result, None);
         }
         assert_eq!(verdict(&control).0, status);
     }

@@ -2,6 +2,8 @@
 //! gates both `describe` text and the handler's fn-map, so what the model
 //! sees is exactly what the interpreter can call.
 
+#![allow(clippy::disallowed_methods)]
+
 use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
 use std::iter;
@@ -17,7 +19,7 @@ use maki_agent::tools::{
 };
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 
 const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
 
@@ -159,8 +161,13 @@ maki.api.register_tool({{
 
 fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("code_execution", CODE_EXECUTION_SRC)
-        .expect("real plugin should load");
+    load_source_as_bundled(
+        &host,
+        CODE_EXECUTION,
+        CODE_EXECUTION_SRC,
+        BundledLoad::default(),
+    )
+    .expect("real plugin should load");
     host.load_source("policy_fixtures", &fixture_plugin())
         .expect("fixture plugin should load");
     (reg, host)
@@ -376,6 +383,8 @@ fn run_on_file(
 
 #[test_case::test_case("text = open(path).read()\nwith open(path, 'w') as f:\n    f.write(text.upper())", "HELLO\n" ; "read_then_write")]
 #[test_case::test_case("with open(path, 'a') as f:\n    f.write('world\\n')\n    f.write('!')", "hello\nworld\n!" ; "append")]
+#[test_case::test_case("with open(path, 'w') as f:\n    f.write('x')", "x" ; "write_is_exact")]
+#[test_case::test_case("await write(path=path, content='x')", "x" ; "write_tool_call_is_exact")]
 fn open_reads_and_writes_through_the_file_tools(code: &str, expected: &str) {
     let (out, content) = run_on_file(code, NO_POLICY, |_| {}, &[]);
     out.expect("open must be served");

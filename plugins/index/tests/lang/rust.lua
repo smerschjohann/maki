@@ -84,7 +84,7 @@ macro_rules! my_macro { () => {}; }
     "mod:",
     "pub utils, internal",
     "macros:",
-    "my_macro!",
+    "my_macro [",
   })
 end)
 
@@ -127,6 +127,21 @@ case("rust_test_module_collapsed", function()
   lacks(out, { "it_works" })
 end)
 
+case("rust_test_range_covers_whole_module", function()
+  local src = "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n\n    #[test]\n    fn b() {}\n}\n"
+  has(idx(src, "rust"), { "tests: [4-10]" })
+end)
+
+case("rust_test_range_spans_every_test_block", function()
+  local src =
+    "fn main() {}\n\n#[cfg(test)]\nmod testing {\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n"
+  has(idx(src, "rust"), { "tests: [4-11]" })
+end)
+
+case("rust_single_line_test_range", function()
+  has(idx("#[test]\nfn a() {}\n", "rust"), { "tests: [2]" })
+end)
+
 case("rust_test_detection", function()
   local cases = {
     { src = "#[test]\nfn it_works() { assert!(true); }\n", test = true, name = "standalone_test" },
@@ -161,4 +176,27 @@ case("rust_doc_comment_line_ranges", function()
     local out = idx(c.src, "rust")
     has(out, { c.expected })
   end
+end)
+
+case("rust_generics_stay_on_the_signature", function()
+  local src = "pub fn parse<T: FromStr>(raw: &str) -> Option<T> { None }\npub type Res<T> = Result<T, ()>;\n"
+  has(idx(src, "rust"), { "pub parse<T: FromStr>(raw: &str) -> Option<T>", "pub type Res<T> = Result<T, ()>" })
+end)
+
+case("rust_items_inside_a_function_are_not_listed", function()
+  local src = "fn outer() {\n    fn inner() {}\n    struct Local { hidden: u8 }\n    const LIMIT: u8 = 1;\n}\n"
+  local out = idx(src, "rust")
+  has(out, { "outer()" })
+  lacks(out, { "inner", "Local", "hidden", "LIMIT" })
+end)
+
+case("rust_pub_fields_survive_truncation", function()
+  local src = "struct Big {\n"
+  for i = 1, 9 do
+    src = src .. "    f" .. i .. ": u8,\n"
+  end
+  src = src .. "    pub last: u8,\n}\n"
+  local out = idx(src, "rust")
+  has(out, { "f8: u8", "pub last: u8", "[2 more truncated]" })
+  lacks(out, { "f9: u8" })
 end)

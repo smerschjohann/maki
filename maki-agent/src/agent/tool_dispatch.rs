@@ -925,18 +925,19 @@ async fn run_native_tool(
         return done_error(reason);
     }
 
-    let header_result = invocation.start_header().await;
-    let start = ToolStartEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        summary: header_result.text(),
-        render_header: header_result.snapshot(),
-        annotation: invocation.start_annotation(),
-        input: None,
-        raw_input: Some(input.clone()),
-        output: invocation.start_output(ctx),
-    };
     if origin.is_model() {
+        let (summary, render_header, compact_header) = invocation.start_header().await.into_parts();
+        let start = ToolStartEvent {
+            id: id.clone(),
+            tool: Arc::clone(&tool_id),
+            summary,
+            render_header,
+            annotation: invocation.start_annotation(),
+            input: None,
+            raw_input: Some(input.clone()),
+            output: invocation.start_output(ctx),
+            compact_header,
+        };
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
     }
 
@@ -1070,6 +1071,7 @@ fn emit_raw_start(
         input: None,
         raw_input: Some(input.clone()),
         output: None,
+        compact_header: None,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
@@ -1359,7 +1361,6 @@ pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
     recent_calls: &mut RecentCalls,
     history: &mut super::history::History,
-    event_tx: &crate::EventSender,
     ctx: &ToolContext,
 ) -> Result<bool, AgentError> {
     let tool_uses: Vec<(String, String, Value, Option<String>)> = response
@@ -1408,7 +1409,8 @@ pub(super) async fn process_tool_calls(
     }
 
     for err in &immediate_errors {
-        event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
+        ctx.event_tx
+            .try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
     let mut ids = Vec::with_capacity(runnable.len());
@@ -1451,7 +1453,7 @@ pub(super) async fn process_tool_calls(
     let mut all_results = results;
     all_results.extend(immediate_errors);
     let tool_msg = crate::types::tool_results(all_results);
-    event_tx.send(AgentEvent::ToolResultsSubmitted {
+    ctx.event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
     })?;
     history.push(tool_msg);
@@ -1477,11 +1479,11 @@ fn classify_error(text: &str) -> &'static str {
     }
 }
 
-fn changed_lines(before: &str, after: &str) -> (u64, u64) {
+fn changed_lines(before: &str, after: &str, timeout: Duration) -> (u64, u64) {
     let mut added = 0;
     let mut removed = 0;
     let diff = similar::TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
+        .timeout(timeout)
         .diff_lines(before, after);
     for change in diff.iter_all_changes() {
         match change.tag() {
@@ -1522,7 +1524,7 @@ fn report(done: &ToolDoneEvent, name: &str, source: &str, input: &Value, took: D
         tool_input: tool_input.as_deref(),
     });
     if let ToolOutput::Diff { before, after, .. } = done.output.as_ref() {
-        let (added, removed) = changed_lines(before, after);
+        let (added, removed) = changed_lines(before, after, DIFF_TIMEOUT);
         maki_otel::emit::lines_of_code(added, removed);
     }
     if !done.is_error {
@@ -3642,7 +3644,6 @@ mod tests {
             probe_turn(ids),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
         )
         .await
@@ -3684,7 +3685,6 @@ mod tests {
             malformed_response(),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
         )
         .await
@@ -3709,20 +3709,14 @@ mod tests {
     async fn repeated_malformed_arguments_trip_the_doom_loop() {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let ctx = stub_ctx(&AgentMode::Build);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
         let mut recent_calls = RecentCalls::new();
         let mut history = History::new(Vec::new());
 
         for attempt in 1..=DOOM_LOOP_THRESHOLD {
-            process_tool_calls(
-                malformed_response(),
-                &mut recent_calls,
-                &mut history,
-                &event_tx,
-                &ctx,
-            )
-            .await
-            .unwrap();
+            process_tool_calls(malformed_response(), &mut recent_calls, &mut history, &ctx)
+                .await
+                .unwrap();
             let text = iter::from_fn(|| rx.try_recv().ok())
                 .find_map(|env| match env.event {
                     AgentEvent::ToolDone(done) => Some(done.output.as_text()),
@@ -3787,7 +3781,6 @@ mod tests {
             probe_turn(&[SLOW_ID, PANICKING_ID, FAST_ID]),
             &mut RecentCalls::new(),
             &mut history,
-            &event_tx,
             &ctx,
         )
         .await
@@ -3840,6 +3833,8 @@ mod telemetry_tests {
 
     const BEFORE: &str = "a\nb\nc\n";
     const AFTER: &str = "a\nB\nc\nd\n";
+    /// Under `DIFF_TIMEOUT` a stalled CI runner gets the coarser counts.
+    const NO_TIMEOUT: Duration = Duration::MAX;
 
     #[test_case("operation was cancelled", ERROR_CANCELLED; "cancelled")]
     #[test_case("command timed out after 120s", ERROR_TIMEOUT; "timed_out")]
@@ -3853,8 +3848,8 @@ mod telemetry_tests {
 
     #[test]
     fn diffs_count_added_and_removed_lines() {
-        assert_eq!(changed_lines(BEFORE, AFTER), (2, 1));
-        assert_eq!(changed_lines(BEFORE, BEFORE), (0, 0));
+        assert_eq!(changed_lines(BEFORE, AFTER, NO_TIMEOUT), (2, 1));
+        assert_eq!(changed_lines(BEFORE, BEFORE, NO_TIMEOUT), (0, 0));
     }
 }
 

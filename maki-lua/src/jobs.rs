@@ -26,7 +26,7 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::fs::{Line, LineCutter, MAX_READ_BYTES, expand_tilde};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::Ceiling;
-use crate::runtime::{Narrowed, with_jobs};
+use crate::runtime::{Narrowed, recv_ready, with_jobs};
 
 const DEFAULT_TAIL: usize = 20;
 pub(crate) const MAX_TAIL_LINES: usize = 1024;
@@ -1027,7 +1027,7 @@ pub(crate) struct JobEvents {
 
 impl JobEvents {
     fn try_recv(&self) -> Option<JobEvent> {
-        let event = self.rx.try_lock().ok()?.try_recv().ok()?;
+        let event = recv_ready(&mut *self.rx.try_lock().ok()?)?;
         self.queue.popped(&event);
         Some(event)
     }
@@ -1401,7 +1401,7 @@ mod tests {
     fn reader_cuts_at_the_read_limit_by_default() {
         let over = MAX_READ_BYTES + 1;
         let mut store = make_store();
-        let cmd = format!("head -c {over} /dev/zero | tr '\\0' x");
+        let cmd = format!("head -c {over} /dev/zero");
         let id = start_job(&mut store, JobSpec::new(task_owner(1), cmd.as_str()));
 
         let events = collect_until_exit(id, || store.next_event(&task_owner(1)));

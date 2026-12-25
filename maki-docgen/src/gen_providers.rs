@@ -33,7 +33,7 @@ const AUTH_RELOADING: &str = r#"## Auth Reloading
 
 Maki re-reads auth from storage and environment variables each time a new agent spawns (`/new`, retry, session load). If you run `maki auth login` in another terminal or change an env var, the next session picks it up without a restart.
 
-You can set multiple API keys in one env var (`ANTHROPIC_API_KEY=sk-1,sk-2,sk-3`). On a rate-limit or auth error, maki switches to the next key right away, with no delay and without spending a retry. Each request walks the pool once before falling back to normal backoff. A plan quota error does not rotate keys, since the quota is per account and the others are just as spent."#;
+You can set multiple API keys in one env var (`ANTHROPIC_API_KEY=sk-1,sk-2,sk-3`). On a rate-limit or auth error, maki switches to the next key right away, with no delay and without spending a retry. Each request walks the pool once before falling back to normal backoff. A plan quota error does not rotate keys, since the quota is per account and the others are just as spent. A response with `x-should-retry: false` still moves on to the next key, but is not retried with backoff."#;
 
 const BASE_URL_OVERRIDES: &str = r#"## Base URL Overrides
 
@@ -59,7 +59,7 @@ You can also set `base_url` for a built-in provider in `~/.config/maki/providers
 base_url = "http://xxxx:1234/v1"
 ```
 
-The built-in provider still owns the slug, so `api_key_env`, `discover_models`, `models` and `protocol` are ignored with a warning. Use a custom slug if you need those. `ollama` and `llama-cpp` read `protocol` values `openai` and `openai-responses` to pick the chat or Responses API.
+The built-in provider still owns the slug, so `api_key_env`, `discover_models` and `protocol` are ignored with a warning, and so is a `models` entry except its `context_window`. Use a custom slug if you need the rest. `ollama` and `llama-cpp` read `protocol` values `openai` and `openai-responses` to pick the chat or Responses API.
 
 ### Self-signed certificates
 
@@ -94,6 +94,8 @@ Sources rank by how sure they are to describe the exact model you asked for:
 
 A curated row is checked against the provider's own pricing page, so it wins for the id it names. For a relative it loses to models.dev, because a rate nobody checked against the id you typed is only a guess.
 
+A `context_window` in `providers.toml`, or under [`provider.models`](/docs/configuration/#provider-models) in `maki.setup`, beats all of these. See [window size](/docs/context/#window-size).
+
 New models start at the **medium** tier until you assign one in the picker."#;
 
 fn providers_toml_section() -> String {
@@ -101,14 +103,12 @@ fn providers_toml_section() -> String {
     let mut plan_examples = String::new();
     let mut builtins: Vec<_> = maki_config::providers::all_builtins();
     builtins.sort_by_key(|b| b.slug);
-    let mut wrote_example = false;
     for b in builtins {
         let Some(plans) = b.plans.filter(|p| p.len() > 1) else {
             continue;
         };
-        if !wrote_example {
+        if plan_examples.is_empty() {
             let _ = writeln!(plan_examples, "```toml");
-            wrote_example = true;
         } else {
             let _ = writeln!(plan_examples);
         }
@@ -131,7 +131,7 @@ fn providers_toml_section() -> String {
             let _ = writeln!(plan_rows, "| {} | `{key}` | {detail} |", b.display_name);
         }
     }
-    if wrote_example {
+    if !plan_examples.is_empty() {
         let _ = writeln!(plan_examples, "```");
     }
 
@@ -207,6 +207,7 @@ supports_vision = false
 | `enable_free_models` | bool | Opencode only. Show free catalog models (default false) |
 | `subsidised_by` | string | Name of the flat subscription prepaying this provider (e.g. `"Max"`). Models bill $0 and show the published list price beside it as a reference. The list-price fallback needs `protocol = "anthropic"` |
 | `supports_deferred_tools` | bool | The endpoint can load a deferred MCP tool without rewriting the cached tools prefix (see [MCP](../mcp/#loads-and-the-prompt-cache)). True for Anthropic direct and Bedrock. A custom `protocol = "anthropic"` provider, or a built-in pointed at another `base_url`, defaults to false and opts in here |
+| `context_window` | u32 | Ceiling in tokens for this provider's models without a row. Replaces the global `context_window`. See [window size](/docs/context/#window-size) |
 | `models` | array | Declared models for custom providers (see below) |
 | `overrides` | table | Aperture only. Per-upstream model overrides (see below) |
 
@@ -216,12 +217,12 @@ supports_vision = false
 |-------|------|---------|-------|
 | `id` | string | required | Model id. Spec becomes `{{slug}}/{{id}}` |
 | `tier` | string | `medium` | `weak`, `medium`, `strong`, or `compaction`. With `discover_models = true`, a declared tier counts only for models the server lists |
-| `context_window` | u32 | protocol default | Tokens of context |
+| `context_window` | u32 | discovered | The model's window in tokens, above or below the discovered one. Ollama and llama.cpp ignore it |
 | `max_output_tokens` | u32 | protocol default | Max completion tokens |
 | `supports_tool_examples` | bool | protocol default | |
-| `supports_thinking` | bool | protocol default | |
-| `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` its only wire effect is that the `disabled` block is never sent |
-| `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. The only thinking control on generic `openai` entries, and it implies `supports_thinking` |
+| `supports_thinking` | bool | protocol default | On generic `openai` entries, `true` also sends the effort as `reasoning_effort` |
+| `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` it also sends the effort, as `supports_thinking = true` does, and the `disabled` block is never sent |
+| `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. On generic `openai` entries it replaces what `supports_thinking = true` sends, and it implies `supports_thinking` |
 | `supports_vision` | bool | protocol default | When false, image input and `view_image` are off |
 | `pricing_input` / `pricing_output` | f64 | 0 | USD per 1M tokens |
 | `pricing_cache_write` / `pricing_cache_read` | f64 | 0 | USD per 1M tokens |
@@ -230,7 +231,9 @@ supports_vision = false
 
 Custom slugs must not reuse a built-in provider name. Maki exits with code 2 at startup if `providers.toml` does not parse or contains an unknown key, so a typo like `api_key_evn` fails there rather than being silently ignored.
 
-Custom `openai`-protocol models control thinking with `thinking_fields`. Each key is a thinking mode, and its JSON fragment merges into the request body. An effort level without a key uses the closest declared level below it, or the lowest declared level if none is below. `off` and `adaptive` need their own keys and never fall back:
+For a custom `openai`-protocol model, `supports_thinking = true` sends the effort as `reasoning_effort`, with the value `low`, `medium` or `high`. A level outside these goes out as the nearest one. Adaptive sends nothing, so the server uses its own default.
+
+If the server uses another field or other values, set `thinking_fields`. Each key is a thinking mode, and its JSON fragment merges into the request body. An effort level without a key uses the closest declared level below it, or the lowest declared level if none is below. `off` and `adaptive` need their own keys and never fall back:
 
 ```toml
 [[my-ollama.models]]
@@ -248,7 +251,7 @@ max = {{ reasoning_effort = "xhigh" }}
 
 A mode you left out sends nothing. The built-in `ollama` slug needs no thinking keys, because it asks Ollama which levels each model takes (see [Ollama](#ollama)). To override that for a model, set `[ollama].base_url` (or `OLLAMA_HOST`) and give `[[ollama.models]]` the thinking keys. Only `supports_thinking`, `requires_thinking` and `thinking_fields` overlay onto a built-in slug. The rest of the entry stays ignored, and startup names the keys it dropped.
 
-Without `thinking_fields`, maki sends `"thinking": {{"type": "disabled"}}` when thinking is off and nothing when it is on. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block. Maki then retries without it, and if the retry works, leaves the block out for that model until restart.
+Without `thinking_fields`, maki sends `"thinking": {{"type": "disabled"}}` when thinking is off. When it is on, maki sends nothing unless the entry has `supports_thinking = true` or `requires_thinking = true`. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block or the effort. Maki then retries without the rejected field, and if the retry works, leaves it out for that model until restart. For the effort this counts per level, so a model that rejects `high` still gets `low`.
 
 You can also create a custom provider interactively with `maki auth login` and choosing the custom option. That writes a starter entry to this file.
 
@@ -282,7 +285,7 @@ context_window = 262144
 supports_vision = true
 ```
 
-Provider-level fields apply to every model from that upstream; per-model entries under `models` win field by field. Fields: `context_window`, `max_output_tokens`, `supports_thinking`, `supports_vision`, `base` (remaps an opaque vendor to a native provider; e.g. `llama-cpp`, `google`, `anthropic`), `path_prefix`, and `like` (see [Borrowing with like](#borrowing-with-like)). Model ids containing dots must be quoted (`"qwen3.6"`) since TOML treats a bare dotted key as a nested table.
+Provider-level fields apply to every model from that upstream, and per-model entries under `models` win field by field. A `context_window` here replaces the discovered window, higher or lower. The other fields are `max_output_tokens`, `supports_thinking`, `supports_vision`, `base` (remaps an opaque vendor to a native provider, for example `llama-cpp`, `google`, `anthropic`), `path_prefix`, and `like` (see [Borrowing with like](#borrowing-with-like)). Model ids containing dots must be quoted (`"qwen3.6"`) since TOML treats a bare dotted key as a nested table.
 
 Without `like`, an Aperture model borrows from the row its upstream id names when Maki knows that provider, so `aperture/openai/gpt-5.4` reads like `openai/gpt-5.4`. For limits, explicit fields win, then the gateway's published limits, then the routed table, then Aperture's fallback. Price comes only from the gateway. A namespaced or unfamiliar id needs a pin:
 
@@ -301,7 +304,7 @@ like = "deepseek/deepseek-flash"
 like = "anthropic/claude-opus-5"
 ```
 
-A model without a native route goes out as chat completions, and claims thinking only with `supports_thinking = true`. It then sends the effort as chat's `reasoning_effort`, whatever `like` names. A gateway that refuses the field gets one replay without it, and Maki leaves the field out for that model until restart:
+A model without a native route goes out as chat completions, and claims thinking only with `supports_thinking = true`. It then sends the effort as chat's `reasoning_effort`, whatever `like` names. A gateway that refuses the field gets one replay without it, and Maki leaves that level out for that model until restart:
 
 ```toml
 [aperture.overrides.azureai.models."gpt-6.1-sol"]
@@ -430,13 +433,13 @@ Every hook is optional. Without any, the provider reads its key from `api_key_en
 | `login(ctx)` | `maki auth login <slug>` |
 | `logout(ctx)` | `maki auth logout <slug>` |
 
-Each hook gets a [`ctx`](/docs/lua-api/#maki-provider-register) table first, with the slug, the current origin and headers, and a `ctx.get_json` helper. Build URLs from `ctx.base_url` so side calls follow a user who points the slug at a gateway. To fail, return `nil, err` with an error from `ctx.get_json` or `maki.provider.http_error`, and Maki retries as it would for a built-in provider.
+Each hook gets a [`ctx`](/docs/lua-api/#maki-provider-register) table first, with the slug, the current origin and headers, and a `ctx.get_json` helper. Build URLs from `ctx.base_url` so side calls follow a user who points the slug at a gateway. To fail, return `nil, err` with an error from `ctx.get_json` or `maki.provider.http_error`, and Maki retries as it would for a built-in provider. If an `auth` hook fails with a 400 or 401, as a token endpoint does for an expired refresh token, Maki asks the user to log in again.
 
 Credentials resolve on the first request. A provider with missing or expired credentials stays in the picker and fails when you send a message, like a built-in provider with no API key.
 
 `maki auth login` lists a provider that defines `login` or `api_key_env`. With `login`, it runs the hook. Otherwise it asks for one of the `plans` if there are any, opens `login_url`, and saves the key you paste.
 
-`map_error` can change the status and message of an API error, for example to turn an opaque vendor error into advice. Retries follow the new status, and `retry-after` still comes from the server.
+`map_error` can change the status and message of an API error, for example to turn an opaque vendor error into advice. Retries follow the new status, and `retry-after` and `x-should-retry` still come from the server.
 
 `build_body` needs the `openai` or `openai-responses` codec, and the `google` codec refuses `system_prefix`. Both mistakes fail at registration.
 

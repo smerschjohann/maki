@@ -216,7 +216,7 @@ pub(crate) fn rows_to_table(lua: &Lua, rows: &[PlanFormRow]) -> LuaResult<Table>
         t.set(ID_KEY, row.id.as_str())?;
         t.set(LABEL_KEY, row.label.as_str())?;
         t.set(DESC_KEY, row.desc.as_str())?;
-        t.set(ACTION_KEY, row.action.map(PlanRowAction::tag))?;
+        t.set(ACTION_KEY, row.action.map(<&str>::from))?;
         out.push(t)?;
     }
     Ok(out)
@@ -270,7 +270,10 @@ fn row_from_table(
         .filter(|label| !label.is_empty())
         .ok_or(NO_LABEL_ERR)?;
     let action = match entry.opt::<String>(ACTION_KEY).unwrap_or_default() {
-        Some(tag) => Some(PlanRowAction::from_tag(&tag).ok_or(UNKNOWN_ACTION_ERR)?),
+        Some(tag) => Some(
+            tag.parse::<PlanRowAction>()
+                .map_err(|_| UNKNOWN_ACTION_ERR)?,
+        ),
         None => None,
     };
     let handler = match entry.opt::<Function>(HANDLER_KEY).unwrap_or_default() {
@@ -376,12 +379,12 @@ pub(crate) fn row_handler_opts(
 /// Read the current plan state. Returns `{ mode, path, content, ready }`:
 /// - `mode` is `"plan"` or `"build"`.
 /// - `path` is the absolute plan path once the session has one, else `nil`.
-/// - `ready` is `true` once the user has been shown the plan for review. That
-///   happens when the agent is done and the plan changed since it was last
+/// - `ready` is `true` once the user has been shown the plan for review. Maki
+///   shows it when the agent is done and the plan changed since it was last
 ///   shown, or on `<C-t>`. It stays `true` while later turns refine the plan.
 /// - `content` is the file contents, `nil` when the plan is not ready or the
-///   read failed. While a turn runs it may be half edited. Implementing uses
-///   the file as it is at that moment, and shows it again first if it changed.
+///   read failed. While a turn runs, the agent may be in the middle of
+///   editing it.
 ///
 /// @param opts table? `session` (string?) Session id, defaults to focused.
 /// @return (table|nil, string|nil) Plan snapshot table, or nil and an error.
@@ -396,10 +399,7 @@ async fn read(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
-    let session = match opts {
-        Some(opts) => opts.opt("session")?,
-        None => None,
-    };
+    let session = opts.as_ref().opt("session")?;
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Plan {
         req: PlanRequest::Read { session },
         reply_tx,

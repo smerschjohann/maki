@@ -61,6 +61,8 @@ Both install to `%LOCALAPPDATA%\maki` and add it to your user PATH. Override wit
 cargo install --locked --git https://github.com/tontinton/maki.git maki
 ```
 
+Building from source needs a C/C++ toolchain and cmake.
+
 ### With Nix
 
 ```sh
@@ -88,14 +90,14 @@ maki
 
 Type what you want done, press Enter, watch it work. Worth knowing on day one:
 
-- **Permissions.** File edits inside the repo run freely. `bash` and web tools ask first: `y` allows once, `s` for the session, `a` for the project. Deny rules always win; `/yolo` skips the prompts. Details in [Permissions](/docs/permissions/).
-- **Plan mode.** `Tab` toggles it. The agent may only write the plan file until you approve, then back to build mode. Each time its turn ends with a changed plan, the plan is shown for approval. `Ctrl+T` brings the form back.
+- **Permissions.** File edits inside the repo run freely. `bash` and web tools ask first: `y` allows once, `s` for the session, `a` for the project. Deny rules always win, and `/yolo` skips the prompts. Details in [Permissions](/docs/permissions/).
+- **Plan mode.** `Tab` toggles it. The agent may only write the plan file. When a turn ends with a changed plan, you review it, and approving goes back to build mode. `Ctrl+T` reopens the review.
 - **Models.** `/model` switches mid-session.
 - **Sessions.** `Ctrl+N` in `/sessions` starts a second session while the first keeps working, and `/sessions` jumps between them. `/new` replaces the current one. Tomorrow, `maki --continue` resumes where you left off.
 - **Slow commands.** `Ctrl+B` moves a running build or subagent to the background and the agent carries on. See [Background Tasks](/docs/background-tasks/).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
 - **Escape hatch.** `Esc Esc` cancels a streaming response. When idle, it rewinds instead.
-- **Help.** `Ctrl+H` lists every keybinding, or see [Keybindings](/docs/keybindings/).
+- **Help.** `/help` lists every keybinding, and so does `Ctrl+H` on terminals that can tell it from Backspace. Or see [Keybindings](/docs/keybindings/).
 
 ## Default model (optional)
 

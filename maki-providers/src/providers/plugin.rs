@@ -4,6 +4,7 @@ use std::future::Future;
 use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 use arc_swap::ArcSwap;
@@ -32,7 +33,9 @@ use crate::{
 use super::catalog;
 use super::codec::{self, BodyHook, CodecOptions, RequestCtx};
 pub use super::codec::{EffortField, OpenAiWire, SessionCarrier, ThinkingWire};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts};
+use super::{
+    KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, UNAUTHORIZED_STATUS, grant_refused,
+};
 
 mod spec;
 
@@ -194,7 +197,7 @@ pub struct ProviderDecl {
     pub session_id: Option<SessionCarrier>,
     /// Send past assistant reasoning back as `reasoning` input items. Only
     /// `codec = "openai-responses"` reads it, and only some providers take
-    /// plaintext reasoning back.
+    /// reasoning back.
     #[serde(default)]
     pub replay_reasoning: bool,
     /// This and the next three describe a model no row or listing covers.
@@ -943,7 +946,7 @@ impl AuthState {
             DeclaredKeys::Resolved { pool, .. } => Ok(Some(pool.clone())),
             DeclaredKeys::Missing { env_var, message } => {
                 debug!(slug, env_var, "declared api key did not resolve");
-                Err(AgentError::Config {
+                Err(AgentError::NotConfigured {
                     message: message.clone(),
                 })
             }
@@ -1035,7 +1038,8 @@ impl AuthState {
     ) -> Result<(), AgentError> {
         let mut fresh = hook
             .call(purpose)
-            .await?
+            .await
+            .map_err(login_required)?
             .into_resolved(slug, &self.hosts())?;
         let stamp = match StateDir::resolve() {
             Ok(dir) => plugin_auth_stamp_async(&dir, slug).await,
@@ -1054,6 +1058,17 @@ impl AuthState {
         *current = fresh;
         *self.store_seen.lock().unwrap() = stamp;
         Ok(())
+    }
+}
+
+/// The agent reads a 400 as a refused body, so a token endpoint's dead grant
+/// goes up as the 401 that asks the user to log in again.
+fn login_required(error: AgentError) -> AgentError {
+    match error {
+        AgentError::Api { message, .. } if grant_refused(&error) => {
+            AgentError::api(UNAUTHORIZED_STATUS, message)
+        }
+        error => error,
     }
 }
 
@@ -1213,8 +1228,9 @@ struct PluginProvider {
 impl PluginProvider {
     /// The single place `map_error` is applied, so it cannot cover streaming
     /// and miss the rest. The hook may restate the status and the message and
-    /// nothing else: `retry_after` is what the server actually asked for, and
-    /// retryability is derived from the status by `retry_kind`.
+    /// nothing else: `retry_after` and `retry_refused` are what the server
+    /// actually said, `uncapped` is what the codec sent, and retryability is
+    /// derived from the status by `retry_kind`.
     fn mapped<'a, T: Send + 'a>(
         &'a self,
         result: Result<T, AgentError>,
@@ -1227,6 +1243,8 @@ impl PluginProvider {
                 status,
                 message,
                 retry_after,
+                retry_refused,
+                uncapped,
             }) = result
             else {
                 return result;
@@ -1244,6 +1262,8 @@ impl PluginProvider {
                 status,
                 message,
                 retry_after,
+                retry_refused,
+                uncapped,
             })
         })
     }
@@ -1401,6 +1421,10 @@ impl Provider for PluginProvider {
     fn served_context_window<'a>(&'a self, model: &'a Model) -> BoxFuture<'a, Option<u32>> {
         self.inner.served_context_window(model)
     }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        self.inner.prompt_cache_ttl()
+    }
 }
 
 /// Builds from registry data alone: no hook runs here, because this is called
@@ -1452,7 +1476,6 @@ pub fn create(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, Agent
 fn codec_options(entry: &PluginEntry, protocol: Protocol) -> CodecOptions {
     let decl = &entry.decl;
     CodecOptions {
-        api_key_env: decl.api_key_env.clone().unwrap_or_default().into(),
         base_url: decl.base_url.clone().unwrap_or_default().into(),
         provider_name: decl.display_name.clone().into(),
         system_prefix: decl.system_prefix.clone(),
@@ -1725,6 +1748,8 @@ mod tests {
     const FOREIGN_ROTATION_REFRESHED: &str =
         "a refresh must adopt another process's rotation before spending a token";
     const RESOLVE_SKIPPED: &str = "a reload before the first request stood in for resolve";
+    const TOKEN_ENDPOINT_ERROR: &str = r#"{"error": "invalid_grant"}"#;
+    const NOT_AN_API_ERROR: &str = "an auth hook's HTTP error must stay an API error";
     const INNER_UNUSED: &str = "the inner provider is not exercised here";
 
     const DISPLAY_NAME: &str = "Plugin";
@@ -1887,6 +1912,14 @@ mod tests {
                     headers: HashMap::from([(AUTH_HEADER.to_string(), FIRST_TOKEN.to_string())]),
                 })
             })
+        }
+    }
+
+    struct FailingAuth(u16);
+
+    impl Hook<AuthPurpose, PluginAuth> for FailingAuth {
+        fn call(&self, _purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
+            Box::pin(async move { Err(AgentError::api(self.0, TOKEN_ENDPOINT_ERROR)) })
         }
     }
 
@@ -2074,6 +2107,27 @@ mod tests {
             [AuthPurpose::Reload, AuthPurpose::Resolve],
             "{RESOLVE_SKIPPED}"
         );
+    }
+
+    #[test_case(400, 401 ; "refused_grant_asks_for_login")]
+    #[test_case(401, 401 ; "refused_client_asks_for_login")]
+    #[test_case(503, 503 ; "endpoint_outage_keeps_its_status")]
+    #[tokio::test]
+    async fn failed_auth_hook_reaches_the_agent_as(endpoint_status: u16, expected: u16) {
+        let _home = isolated_home();
+        let entry = entry_with(ProviderHooks {
+            auth: Some(Arc::new(FailingAuth(endpoint_status))),
+            ..ProviderHooks::default()
+        });
+
+        let AgentError::Api {
+            status, message, ..
+        } = entry.ensure_auth().await.unwrap_err()
+        else {
+            panic!("{NOT_AN_API_ERROR}");
+        };
+
+        assert_eq!((status, message.as_str()), (expected, TOKEN_ENDPOINT_ERROR));
     }
 
     /// One package's token must not survive being replaced by another. The
@@ -2796,7 +2850,7 @@ mod tests {
             model: &model,
             opts: RequestOptions {
                 thinking: requested,
-                fast: false,
+                ..Default::default()
             }
             .clamped(&model),
             discovered: None,
@@ -2841,7 +2895,7 @@ mod tests {
             model: &model,
             opts: RequestOptions {
                 thinking,
-                fast: false,
+                ..Default::default()
             },
             discovered: None,
         };
@@ -3453,6 +3507,8 @@ mod tests {
             status,
             message: UPSTREAM_SAID_NO.to_string(),
             retry_after,
+            retry_refused: false,
+            uncapped: false,
         }
     }
 
@@ -3473,10 +3529,12 @@ mod tests {
         assert_eq!(error.retry_kind(), None);
     }
 
-    /// The hook restates status and message. Retryability and `Retry-After`
-    /// stay maki's to decide.
+    /// The hook restates status and message. Retryability, `Retry-After` and
+    /// `x-should-retry` stay maki's to decide.
+    #[test_case(false ; "a_retry_the_server_allows")]
+    #[test_case(true  ; "a_retry_the_server_refused")]
     #[tokio::test]
-    async fn map_error_remaps_the_status_only() {
+    async fn map_error_remaps_the_status_only(retry_refused: bool) {
         const RETRY_AFTER: Duration = Duration::from_secs(7);
         const REMAPPED: &str = "slow down";
         let provider = provider_with(ProviderHooks {
@@ -3488,7 +3546,13 @@ mod tests {
         });
 
         let error = provider
-            .mapped::<()>(Err(api_error(NOT_RETRYABLE, Some(RETRY_AFTER))))
+            .mapped::<()>(Err(AgentError::Api {
+                status: NOT_RETRYABLE,
+                message: UPSTREAM_SAID_NO.to_string(),
+                retry_after: Some(RETRY_AFTER),
+                retry_refused,
+                uncapped: false,
+            }))
             .await
             .unwrap_err();
 
@@ -3497,6 +3561,7 @@ mod tests {
         );
         assert_eq!(error.retry_kind(), Some(RetryKind::RateLimit));
         assert_eq!(error.retry_after(), Some(RETRY_AFTER));
+        assert_eq!(error.is_retry_refused(), retry_refused);
     }
 
     #[test]

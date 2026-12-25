@@ -11,6 +11,8 @@
 //! why each test here boots its own host and leans on `cargo nextest` giving
 //! every test its own process.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 use std::iter;
 use std::net::TcpListener;
@@ -305,7 +307,7 @@ fn stream(
         &tx,
         RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         },
         None,
     ));

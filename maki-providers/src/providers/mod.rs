@@ -11,6 +11,7 @@ use std::time::Duration;
 use bytes::Buf;
 use futures::stream::try_unfold;
 use futures::{Stream, TryStreamExt};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{HeaderMap, HeaderName};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Proxy, Request, RequestBuilder, Response};
@@ -59,6 +60,12 @@ pub(crate) const UNAUTHORIZED_STATUS: u16 = 401;
 const BAD_REQUEST_STATUS: u16 = 400;
 const AUTHORIZATION_HEADER: &str = "authorization";
 const BEARER_PREFIX: &str = "Bearer ";
+const NOT_AN_OBJECT: &str = "tool input must be a JSON object";
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 #[cfg(test)]
 const TEST_HEADERS_INVALID: &str = "a test's auth headers must parse";
 
@@ -80,16 +87,23 @@ pub fn user_agent() -> &'static str {
 
 /// Decode a tool call's JSON arguments. Empty arguments are valid, since a
 /// tool without parameters sends none. `Err` carries why the arguments are
-/// not JSON, which dispatch reports instead of validating an empty object.
+/// not a JSON object, which dispatch reports instead of validating an empty
+/// object. Valid JSON like `null` is an error too: the call goes back to the
+/// API in every later request, and Anthropic rejects any input that is not
+/// an object with a 400, which leaves the session stuck.
 pub(crate) fn parse_tool_input(tool: &str, arguments: &str) -> Result<Value, String> {
     let arguments = arguments.trim();
     if arguments.is_empty() {
         return Ok(Value::Object(Default::default()));
     }
-    match serde_json::from_str(arguments) {
-        Ok(input) => {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(input @ Value::Object(_)) => {
             debug!(tool = %tool, json = %arguments, "tool input JSON");
             Ok(input)
+        }
+        Ok(_) => {
+            warn!(tool = %tool, json = %arguments, "tool input is not a JSON object");
+            Err(format!("{NOT_AN_OBJECT}, got `{arguments}`"))
         }
         Err(e) => {
             warn!(error = %e, tool = %tool, json = %arguments, "malformed tool JSON");
@@ -165,13 +179,7 @@ pub(crate) async fn refreshed_tokens(
     let fresh = match refresh(&current).await {
         Ok(fresh) => fresh,
         Err(e) => {
-            let cleared = matches!(
-                e,
-                AgentError::Api {
-                    status: BAD_REQUEST_STATUS | UNAUTHORIZED_STATUS,
-                    ..
-                }
-            );
+            let cleared = grant_refused(&e);
             warn!(provider, cleared, error = %e, "OAuth refresh failed");
             if cleared {
                 let (dir, owned) = (dir.clone(), provider.to_owned());
@@ -194,6 +202,16 @@ pub(crate) async fn refreshed_tokens(
         warn!(provider, error = %e, "could not persist refreshed OAuth tokens");
     }
     Ok(fresh)
+}
+
+pub(crate) fn grant_refused(error: &AgentError) -> bool {
+    matches!(
+        error,
+        AgentError::Api {
+            status: BAD_REQUEST_STATUS | UNAUTHORIZED_STATUS,
+            ..
+        }
+    )
 }
 
 /// Whether `held` must give way to the stored tokens: it expired, or a peer
@@ -279,8 +297,10 @@ impl ResolvedAuth {
     /// The access token behind the bearer header, so a 401 retry can say which
     /// token it was using.
     pub(crate) fn access_token(&self) -> Option<&str> {
-        self.header(AUTHORIZATION_HEADER)?
-            .strip_prefix(BEARER_PREFIX)
+        let (scheme, token) = self
+            .header(AUTHORIZATION_HEADER)?
+            .split_at_checked(BEARER_PREFIX.len())?;
+        scheme.eq_ignore_ascii_case(BEARER_PREFIX).then_some(token)
     }
 
     /// No credentials, not even `[<slug>.headers]`: what an auth cell holds
@@ -373,20 +393,13 @@ pub(crate) fn with_prefix<'a>(
     }
 }
 
+pub(crate) fn resolve_base_url(slug: &str) -> Option<String> {
+    let config = maki_config::providers::ProvidersConfig::load();
+    maki_config::providers::resolve_base_url(slug, config.get(slug))
+}
+
 pub(crate) fn urlenc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
+    utf8_percent_encode(s, UNRESERVED).to_string()
 }
 
 #[derive(Deserialize)]
@@ -638,7 +651,7 @@ pub struct KeyPool {
 
 impl KeyPool {
     pub fn from_env(env_var: &str) -> Result<Self, AgentError> {
-        let raw = std::env::var(env_var).map_err(|_| AgentError::Config {
+        let raw = std::env::var(env_var).map_err(|_| AgentError::NotConfigured {
             message: format!("{env_var} not set"),
         })?;
         let keys: Vec<String> = raw
@@ -647,14 +660,11 @@ impl KeyPool {
             .filter(|s| !s.is_empty())
             .collect();
         if keys.is_empty() {
-            return Err(AgentError::Config {
+            return Err(AgentError::NotConfigured {
                 message: format!("{env_var} is empty"),
             });
         }
-        Ok(Self {
-            keys: Arc::new(keys),
-            index: Arc::new(AtomicUsize::new(0)),
-        })
+        Ok(Self::from_keys(keys))
     }
 
     pub fn resolve(slug: &str, env_var: &str) -> Result<Self, AgentError> {
@@ -670,7 +680,7 @@ impl KeyPool {
             debug!(slug, "resolved API key from providers.toml");
             return Ok(Self::from_keys(vec![key]));
         }
-        Err(AgentError::Config {
+        Err(AgentError::NotConfigured {
             message: format!(
                 "{env_var} not set and no saved credentials for '{slug}': run `maki auth login {slug}`"
             ),
@@ -864,6 +874,14 @@ mod tests {
         assert!(err.contains("line 1"), "err: {err}");
     }
 
+    #[test_case("null" ; "null")]
+    #[test_case("[]" ; "array")]
+    #[test_case("\"ls\"" ; "string")]
+    fn parse_tool_input_rejects_json_that_is_not_an_object(arguments: &str) {
+        let err = parse_tool_input("bash", arguments).unwrap_err();
+        assert!(err.starts_with(NOT_AN_OBJECT), "err: {err}");
+    }
+
     fn state_with_tokens(access: &str) -> TempDir {
         let dir = TempDir::new().expect("temp dir");
         let state = StateDir::from_path(dir.path().to_path_buf());
@@ -1017,8 +1035,20 @@ mod tests {
     #[test_case("a b", "a%20b" ; "space")]
     #[test_case("a:b", "a%3Ab" ; "colon")]
     #[test_case("abc", "abc"   ; "passthrough")]
+    #[test_case("-_.~", "-_.~" ; "unreserved_marks")]
+    #[test_case("é", "%C3%A9"  ; "multibyte")]
+    #[test_case("+/%=", "%2B%2F%25%3D" ; "reserved")]
     fn urlenc_encodes(input: &str, expected: &str) {
         assert_eq!(urlenc(input), expected);
+    }
+
+    #[test_case("Bearer sk-1", Some(KEY_1) ; "canonical_scheme")]
+    #[test_case("bearer sk-1", Some(KEY_1) ; "lowercase_scheme")]
+    #[test_case("Basic sk-1", None         ; "other_scheme")]
+    #[test_case("Bear", None               ; "shorter_than_the_scheme")]
+    fn access_token_ignores_scheme_case(value: &str, expected: Option<&str>) {
+        let auth = ResolvedAuth::for_test(None, vec![(AUTHORIZATION_HEADER.into(), value.into())]);
+        assert_eq!(auth.access_token(), expected);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1207,10 +1237,12 @@ mod tests {
     fn resolve_returns_error_when_nothing_found() {
         let slug = format!("test_resolve_none_{}", fastrand::u32(..));
         let env_var = format!("MAKI_TEST_KEY_NONE_{}", fastrand::u32(..));
-        let result = KeyPool::resolve(&slug, &env_var);
-        assert!(result.is_err());
-        let msg = format!("{result:?}");
-        assert!(msg.contains(&env_var) || msg.contains(&slug));
+        match KeyPool::resolve(&slug, &env_var) {
+            Err(AgentError::NotConfigured { message }) => {
+                assert!(message.contains(&env_var) || message.contains(&slug));
+            }
+            other => panic!("expected NotConfigured error, got {:?}", other.err()),
+        }
     }
 
     const TEST_SLUG: &str = "gateway";

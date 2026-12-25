@@ -45,16 +45,34 @@ static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
     let id = MakiId::generate().to_string();
     id[id.len() - PROCESS_TAG_LEN..].to_owned()
 });
-/// Gateways and models that refused the thinking fields maki adds. It lives in
-/// a static because providers get rebuilt, on a model switch for example, and
-/// each new one would pay for the refusal again. Nothing is saved to disk, so a
-/// gateway that learns the fields gets them back after a restart.
-static THINKING_REFUSED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+/// The thinking fields maki adds that a gateway refused. It lives in a static
+/// because providers get rebuilt, on a model switch for example, and each new
+/// one would pay for the refusal again. Nothing is saved to disk, so a gateway
+/// that learns the fields gets them back after a restart.
+static THINKING_REFUSED: Mutex<BTreeSet<ThinkingOffer>> = Mutex::new(BTreeSet::new());
+
+/// One thinking field as it went out. A gateway that refuses the `thinking`
+/// block can still take `reasoning_effort`, and one that refuses `high` can
+/// still take `low`, so a refusal counts for this field and value only.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ThinkingOffer {
+    base_url: String,
+    model: String,
+    field: String,
+    value: String,
+}
+
+fn remove_offers(body: &mut Value, offers: &[ThinkingOffer]) {
+    if let Some(object) = body.as_object_mut() {
+        for offer in offers {
+            object.remove(&offer.field);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct OpenAiCompatConfig {
     pub slug: Cow<'static, str>,
-    pub api_key_env: Cow<'static, str>,
     pub base_url: Cow<'static, str>,
     pub max_tokens_field: Cow<'static, str>,
     pub include_stream_usage: bool,
@@ -215,20 +233,34 @@ impl OpenAiCompatProvider {
         if thinking_keys.is_empty() {
             return self.do_stream(model, headers, &body, event_tx, auth).await;
         }
-        let gateway = (self.base_url(auth), model.id.clone());
-        let refused_before = THINKING_REFUSED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&gateway);
-        if !refused_before {
+        let base_url = self.base_url(auth);
+        let (refused, offered): (Vec<ThinkingOffer>, Vec<ThinkingOffer>) = {
+            let remembered = THINKING_REFUSED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            thinking_keys
+                .iter()
+                .map(|key| {
+                    let field: &str = key.as_ref();
+                    ThinkingOffer {
+                        base_url: base_url.clone(),
+                        model: model.id.clone(),
+                        field: field.to_owned(),
+                        value: body[field].to_string(),
+                    }
+                })
+                .partition(|offer| remembered.contains(offer))
+        };
+        remove_offers(&mut body, &refused);
+        if !offered.is_empty() {
             match self.do_stream(model, headers, &body, event_tx, auth).await {
                 Err(error)
-                    if thinking_keys
+                    if offered
                         .iter()
-                        .any(|key| error.rejects_param(key.as_ref())) =>
+                        .any(|offer| error.rejects_param(&offer.field)) =>
                 {
                     warn!(
-                        base_url = %gateway.0,
+                        base_url = %base_url,
                         model = %model.id,
                         %error,
                         "gateway refused the thinking fields, retrying without them. \
@@ -238,17 +270,13 @@ impl OpenAiCompatProvider {
                 result => return result,
             }
         }
-        if let Some(object) = body.as_object_mut() {
-            for key in thinking_keys {
-                object.remove(key.as_ref());
-            }
-        }
+        remove_offers(&mut body, &offered);
         let result = self.do_stream(model, headers, &body, event_tx, auth).await;
         if result.is_ok() {
             THINKING_REFUSED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(gateway);
+                .extend(offered);
         }
         result
     }
@@ -318,15 +346,32 @@ impl OpenAiCompatProvider {
             .as_u64()
             .or_else(|| m["max_model_len"].as_u64())
             .or_else(|| m["max_context_length"].as_u64())
-            .and_then(|v| u32::try_from(v).ok());
+            .or_else(|| m["max_input_tokens"].as_u64())
+            // NVIDIA Dynamo's frontend.
+            .or_else(|| m["context_window"].as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
         let max_output_tokens = m["max_tokens"]
             .as_u64()
             .or_else(|| m["max_output_length"].as_u64())
+            .or_else(|| m["max_output_tokens"].as_u64())
             .and_then(|v| u32::try_from(v).ok());
         let supports_vision = m["input_modalities"]
             .as_array()
             .or_else(|| m["architecture"]["input_modalities"].as_array())
             .map(|mods| mods.iter().any(|v| v.as_str() == Some("image")));
+        // A server that says what it produces can list an image or an audio model
+        // beside its chat ones. Nothing here chats in anything but text, so one
+        // that answers in anything but text is not a model to offer, and dropping
+        // it here saves every caller from having to. A server that says nothing
+        // keeps its rows, which is most of them.
+        if m["output_modalities"]
+            .as_array()
+            .or_else(|| m["architecture"]["output_modalities"].as_array())
+            .is_some_and(|mods| !mods.iter().any(|v| v.as_str() == Some("text")))
+        {
+            return None;
+        }
         let pricing = m["pricing"].as_object().and_then(|p| {
             Some(crate::model::ModelPricing::per_million(
                 p.get("prompt")?.as_str()?.parse().ok()?,
@@ -348,12 +393,8 @@ impl OpenAiCompatProvider {
             context_window,
             max_output_tokens,
             pricing,
-            supports_thinking: None,
             supports_vision,
-            tier: None,
-            provider_info: None,
-            extra: None,
-            effort: None,
+            ..Default::default()
         })
     }
 
@@ -399,6 +440,7 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
                         ContentBlock::ToolUse { .. }
                         | ContentBlock::Thinking { .. }
                         | ContentBlock::RedactedThinking { .. }
+                        | ContentBlock::EncryptedReasoning { .. }
                         | ContentBlock::Unknown(_) => {}
                     }
                 }
@@ -442,6 +484,7 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
                         ContentBlock::ToolResult { .. }
                         | ContentBlock::Image { .. }
                         | ContentBlock::RedactedThinking { .. }
+                        | ContentBlock::EncryptedReasoning { .. }
                         | ContentBlock::Unknown(_) => {}
                     }
                 }
@@ -677,6 +720,7 @@ impl StreamedText {
                 thinking: self.reasoning,
                 signature: None,
                 reasoning_id: self.reasoning_id,
+                progress_update: false,
             });
         }
         if !self.text.is_empty() {
@@ -929,10 +973,51 @@ data: [DONE]\n\n";
         assert_eq!(info.max_output_tokens, Some(65_536));
     }
 
+    #[test_case("context_length" ; "openrouter")]
+    #[test_case("max_model_len" ; "vllm")]
+    #[test_case("max_context_length" ; "max_context_length")]
+    #[test_case("context_window" ; "dynamo")]
+    fn default_model_parser_reads_each_context_field(field: &str) {
+        let info =
+            OpenAiCompatProvider::default_model_parser(&json!({"id": "m", field: 32_768})).unwrap();
+        assert_eq!(info.context_window, Some(32_768));
+    }
+
+    #[test_case(json!({"id": "m"}) ; "missing")]
+    #[test_case(json!({"id": "m", "context_window": "32768"}) ; "string")]
+    #[test_case(json!({"id": "m", "context_window": 0}) ; "zero")]
+    #[test_case(json!({"id": "m", "context_window": -1}) ; "negative")]
+    #[test_case(json!({"id": "m", "context_window": 1_u64 << 32}) ; "above_u32")]
+    fn default_model_parser_unusable_context_stays_none(m: Value) {
+        let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
+        assert_eq!(info.context_window, None);
+    }
+
+    #[test]
+    fn default_model_parser_reads_litellm_limits() {
+        let m = json!({"id": "m", "max_input_tokens": 1_048_576, "max_output_tokens": 32_768});
+        let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
+        assert_eq!(info.context_window, Some(1_048_576));
+        assert_eq!(info.max_output_tokens, Some(32_768));
+    }
+
     #[test]
     fn default_model_parser_missing_pricing_stays_none() {
         let info = OpenAiCompatProvider::default_model_parser(&json!({"id": "m"})).unwrap();
         assert!(info.pricing.is_none());
+    }
+
+    /// A server may list an image or an audio model beside its chat ones, and
+    /// nothing here chats in anything but text.
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": ["image"]}}), false ; "nested_image_output")]
+    #[test_case(json!({"id": "m", "output_modalities": ["audio"]}), false ; "top_level_audio_output")]
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": []}}), false ; "an_empty_output_list")]
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": ["text"]}}), true ; "text_output_kept")]
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": ["text", "image"]}}), true ; "text_beside_image_output_kept")]
+    #[test_case(json!({"id": "m"}), true ; "a_server_that_says_nothing_keeps_its_row")]
+    fn default_model_parser_keeps_only_what_answers_in_text(m: Value, kept: bool) {
+        let parsed = OpenAiCompatProvider::default_model_parser(&m);
+        assert_eq!(parsed.is_some(), kept);
     }
 
     #[test_case(json!({"id": "m", "input_modalities": ["text", "image"]}), Some(true) ; "image_modality_enables_vision")]
@@ -1086,8 +1171,9 @@ data: [DONE]\n\n";
             match e {
                 ProviderEvent::ThinkingDelta { text } => thinking.push(text),
                 ProviderEvent::TextDelta { text } => text_deltas.push(text),
-                ProviderEvent::ToolUseStart { .. } => {}
-                ProviderEvent::PromptProgress { .. } => {}
+                ProviderEvent::ProgressUpdate { .. }
+                | ProviderEvent::ToolUseStart { .. }
+                | ProviderEvent::PromptProgress { .. } => {}
             }
         }
         assert_eq!(thinking, vec!["Let me think", "..."]);
@@ -1500,6 +1586,7 @@ data: [DONE]\n\n";
                     thinking: "Let me think...".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text {
                     text: "Hello".into(),
@@ -1522,6 +1609,7 @@ data: [DONE]\n\n";
                 thinking: "Just thinking...".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             }],
             ..Default::default()
         }];
@@ -1584,7 +1672,6 @@ data: [DONE]\n\n";
 
     static TEST_CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
         slug: Cow::Borrowed("top-p-test"),
-        api_key_env: Cow::Borrowed(""),
         base_url: Cow::Borrowed("https://example.test/v1"),
         max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
         include_stream_usage: true,

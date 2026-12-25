@@ -201,11 +201,24 @@ Plugins can add their own entries to the popup, such as issues after `#` or peop
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/compact keep the repro steps` steers that one summary, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers every summary. The [compaction tier](/docs/providers/) model writes the summary when one is set. If the summary comes back empty twice, the session stays as it was.
+Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. The summary is followed by the most recent messages verbatim. `agent.compaction_keep_recent` is the token budget for that tail, counted from the newest message back. It defaults to 0, which disables the tail.
 
-Compaction replaces the older turns in the session's on-disk log with the summary. The dropped turns are not lost: before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It holds the dropped turns with their subagent transcripts and tool output, which the live session no longer keeps. Archives stay until you delete the session. The highest number is the newest.
+Keeping the tail gives up the cheap fork summary. A fork has to extend the last request Maki sent, and with a tail the summarized part is shorter than that request. The summary then runs as a new request with no cached discount. See [fork mode](/docs/hooks/#fork-mode) for the full conditions.
 
-An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki you have to put it back in place of the live log, which drops the session's current state, so move that out of the way first:
+- `/compact` compacts now. `/compact keep the repro steps` steers that one summary.
+- `agent.compaction_instructions` steers every summary.
+- `/usage` shows where the tokens went.
+- `MAKI_DISABLE_AUTOCOMPACT=1` turns off automatic compaction. `/compact` still works.
+
+The [compaction tier](/docs/providers/) model writes the summary when one is set. Maki asks once more when a summary comes back empty or cut off, and a second empty one leaves the session as it was. To write summaries your own way, see the [`agent.compact`](/docs/hooks/#agent-compact) slot.
+
+A plugin can also let the model compact on its own: wrap [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) in a `compact` tool, and Maki compacts before the next request.
+
+### Archives
+
+Compaction replaces the older turns in the session's on-disk log with the summary. Before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout), with its subagent transcripts and tool output. Archives stay until you delete the session. The highest number is the newest.
+
+An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki, put it in place of the live log. Move the live log out of the way first:
 
 ```sh
 cd ~/.local/state/maki/sessions
@@ -214,9 +227,23 @@ cp archive/<session-id>/<n>.jsonl <session-id>.jsonl
 maki -r <session-id>
 ```
 
-`MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
+### Window size
 
-A plugin can let the model compact on its own. [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) queues the same compaction as `/compact`, with optional guidance text, so a plugin can wrap it in a `compact` tool. When the model calls that tool, Maki compacts before the next request and the run continues from the summary.
+`/context` shows the window the session uses. A smaller window compacts sooner, which keeps each request cheaper.
+
+- `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
+- `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
+
+The same window can be set in config, most specific first:
+
+| Where | Effect |
+|-------|--------|
+| `context_window` under [`provider.models`](/docs/configuration/#provider-models) for a `provider/model-id` | That model's window, above a `providers.toml` row |
+| `context_window` on a model row in [`providers.toml`](/docs/providers/#providers-toml) | That model's window, above or below what the provider reports. Ollama and llama.cpp keep the number their server reports |
+| `context_window` under `provider.models` for a provider slug | Only lowers a model without a row, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one |
+| `context_window` on a provider in `providers.toml` | Ceiling for that provider's models without a row |
+| `context_window` in [`maki.setup`](/docs/configuration/) | Ceiling for every provider that sets none |
+| `/context <tokens>` | Ceiling for this session, on top of the above |
 
 ## Background tasks
 
@@ -241,5 +268,13 @@ To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still get
 `/tasks` lists the session's jobs that a plugin started with `shared = true`, running ones first and exited ones after them. Ctrl+S kills a running one the same way; Ctrl+R filters the jobs down to the running ones.
 
 Background and blocking tasks share `plugins.task.max_concurrent`. Plan mode still blocks its file writes. [Background Tasks](/docs/background-tasks/) covers permission prompts, what stops a task, and headless runs.
+
+### Resume a subagent
+
+The `task` plugin saves each subagent's conversation after every round, also for tasks in a `batch`. When a subagent fails, or is cut together with its parent's turn, its error gives the model a resume id. For a background subagent that was [lost](/docs/background-tasks/#lost-tasks), the task id in the notice is the resume id. For a lost `batch`, use the ids its receipt lists for each task. Ask the model to continue, and it calls `task` with `{"resume":"<id>", "description":"resume", "prompt":"new instructions"}` to go on from the saved messages and tool results. `description` is required by the schema but ignored on resume. With `background: true` the parent keeps working.
+
+The checkpoint stays on disk until it is used, you delete the session, or `plugins.task.keep_days` pass (7 by default, -1 for no limit), so it survives `/reload` and restarts. Only the original parent can use it, and only once. A task that is still running cannot be resumed. Each attempt gets a new task id. A subagent that finished, or that was [stopped on purpose](/docs/background-tasks/#stop-a-task), leaves nothing to resume.
+
+If you quit or run `/reload` during a blocking task, the checkpoint stays but the error with the id does not reach the chat. Press `Esc` first, so the model can find the id later.
 
 Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.

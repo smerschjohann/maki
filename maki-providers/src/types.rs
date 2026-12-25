@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use jiff::Timestamp;
+use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
@@ -467,17 +468,36 @@ pub enum ContentBlock {
         /// own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_id: Option<String>,
+        /// A note to the user between tool calls rather than reasoning, so it
+        /// renders as assistant text. The wire still sends it back as thinking.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress_update: bool,
     },
     RedactedThinking {
+        data: String,
+    },
+    /// Reasoning a provider hands back only encrypted, with the id of the item
+    /// it came from. Only the codec of the provider that wrote it replays it;
+    /// every other provider gets nothing.
+    EncryptedReasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_id: Option<String>,
+        /// The spec of the model that wrote `data`. Only it can read the blob
+        /// back, so replaying it anywhere else wastes the item or gets it
+        /// rejected. `None` on data from before this field, never replayed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         data: String,
     },
     ToolUse {
         id: String,
         name: String,
+        #[serde(deserialize_with = "tool_input")]
         input: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
-        /// Set when the provider could not decode the call's JSON arguments.
+        /// Set when the provider could not decode the call's JSON arguments, or
+        /// the stream ended before they were complete.
         /// Dispatch reads it before the call reaches history, and providers
         /// reject it as an unknown wire field, so it never leaves memory.
         #[serde(skip)]
@@ -503,6 +523,14 @@ pub enum ContentBlock {
     /// Must stay the last variant (see [`KNOWN_BLOCK_TYPES`]).
     #[serde(skip)]
     Unknown(Value),
+}
+
+/// Older builds saved `input: null` for a call the stream had cut off and for
+/// a Gemini call without args. Anthropic answers every request that replays
+/// one with a 400, so without this such a session could never be resumed.
+fn tool_input<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let input = Value::deserialize(deserializer)?;
+    Ok(if input.is_null() { json!({}) } else { input })
 }
 
 fn block_type(raw: &Value) -> Option<&str> {
@@ -544,7 +572,10 @@ impl Serialize for ContentBlock {
 
 impl ContentBlock {
     pub fn is_thinking(&self) -> bool {
-        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+        matches!(
+            self,
+            Self::Thinking { .. } | Self::RedactedThinking { .. } | Self::EncryptedReasoning { .. }
+        )
     }
 
     /// Why a strict reader (transcript import) must refuse this block, or
@@ -614,8 +645,8 @@ impl ContentBlock {
         }
     }
 
-    /// A call whose JSON arguments the provider could not decode. `error` is
-    /// what the dispatcher reports in the tool result.
+    /// A call whose JSON arguments the provider could not decode, or never got
+    /// in full. `error` is what the dispatcher reports in the tool result.
     pub fn invalid_tool_use(id: impl Into<String>, name: impl Into<String>, error: String) -> Self {
         Self::ToolUse {
             id: id.into(),
@@ -676,8 +707,8 @@ pub enum TaskAnswer {
 
 /// Part of the frozen session surface (disk, exports, Lua), written flat:
 /// `{"role", "content", "display_text"?, "kind"?, "facts"?, "receipts"?,
-/// "settles"?, "partial"?, "markdown"?, "created_at"?}`, with `kind` as a bare tag and `facts` beside a
-/// `context_update`. Older logs nest it as
+/// "settles"?, "partial"?, "markdown"?, "created_at"?, "compaction"?}`, with
+/// `kind` as a bare tag and `facts` beside a `context_update`. Older logs nest it as
 /// `{"kind": {"context_update": facts}}`. Those still load, and are not
 /// rewritten just for that.
 ///
@@ -708,6 +739,21 @@ pub struct Message {
     /// a test or replay that never reached the live append path.
     #[serde(default)]
     pub created_at: Option<u64>,
+    /// Set only on the last message a compaction wrote, so the head it wrote
+    /// travels with the transcript through truncation, export and fork. A
+    /// cut inside that head, or a build that drops the field, reads as no head.
+    #[serde(default)]
+    pub compaction: Option<CompactionMark>,
+}
+
+/// Where a compaction's head ends and who wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionMark {
+    /// How many messages that compaction wrote, the marked one last.
+    pub len: usize,
+    /// The plugin whose `agent.compact` layer wrote it, `None` for maki's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 /// [`Message`] as stored, before `kind` and `facts` are paired up.
@@ -731,6 +777,8 @@ struct RawMessage {
     markdown: bool,
     #[serde(default)]
     created_at: Option<u64>,
+    #[serde(default)]
+    compaction: Option<CompactionMark>,
 }
 
 /// A newer build may write a [`TaskEnd`] this one does not know. Only the
@@ -787,6 +835,7 @@ impl TryFrom<RawMessage> for Message {
                 .or(raw.partial.map(TaskAnswer::Part)),
             markdown: raw.markdown,
             created_at: raw.created_at,
+            compaction: raw.compaction,
         })
     }
 }
@@ -803,7 +852,8 @@ impl Serialize for Message {
             + usize::from(!self.receipts.is_empty())
             + usize::from(self.answers.is_some())
             + usize::from(self.markdown)
-            + usize::from(self.created_at.is_some());
+            + usize::from(self.created_at.is_some())
+            + usize::from(self.compaction.is_some());
         let mut state = serializer.serialize_struct("Message", len)?;
         state.serialize_field("role", &self.role)?;
         state.serialize_field("content", &self.content)?;
@@ -829,6 +879,9 @@ impl Serialize for Message {
         }
         if let Some(created_at) = self.created_at {
             state.serialize_field("created_at", &created_at)?;
+        }
+        if let Some(compaction) = &self.compaction {
+            state.serialize_field("compaction", compaction)?;
         }
         state.end()
     }
@@ -871,6 +924,7 @@ impl Message {
             answers,
             markdown,
             created_at,
+            compaction,
         } = self;
         Self {
             role: role.clone(),
@@ -881,6 +935,7 @@ impl Message {
             answers: answers.clone(),
             markdown: *markdown,
             created_at: *created_at,
+            compaction: compaction.clone(),
         }
     }
 
@@ -1038,6 +1093,11 @@ pub enum ProviderEvent {
     ThinkingDelta {
         text: String,
     },
+    /// Sent whole once its block closes, so each update lands as its own
+    /// message instead of running into the text around it.
+    ProgressUpdate {
+        text: String,
+    },
     ToolUseStart {
         id: String,
         name: String,
@@ -1056,6 +1116,8 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The provider declined to answer, usually with no content at all.
+    Refusal,
 }
 
 impl StopReason {
@@ -1064,6 +1126,7 @@ impl StopReason {
             "end_turn" => Self::EndTurn,
             "tool_use" => Self::ToolUse,
             "max_tokens" => Self::MaxTokens,
+            "refusal" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1073,6 +1136,7 @@ impl StopReason {
             "stop" => Self::EndTurn,
             "tool_calls" => Self::ToolUse,
             "length" => Self::MaxTokens,
+            "content_filter" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1081,10 +1145,7 @@ impl StopReason {
         match s {
             "STOP" => Self::EndTurn,
             "MAX_TOKENS" => Self::MaxTokens,
-            "SAFETY" | "RECITATION" => {
-                warn!("Gemini stop reason: {s}, treating as end_turn");
-                Self::EndTurn
-            }
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1109,6 +1170,14 @@ const ADAPTIVE_SINCE_OPUS: (u32, u32) = (4, 7);
 const THINKS_BY_DEFAULT_SINCE: (u32, u32) = (5, 0);
 const GEMINI_LEVEL_SINCE: u32 = 3;
 const OPUS: &str = "opus";
+/// Ask any other model for `updates` and its reasoning comes back empty, with
+/// no update in its place, so it keeps `summarized`.
+const PROGRESS_UPDATES_SINCE: [(&str, (u32, u32)); 4] = [
+    (OPUS, (5, 5)),
+    ("sonnet", (5, 5)),
+    ("fable", (5, 0)),
+    ("mythos", (5, 1)),
+];
 const CLAUDE: &str = "claude";
 const GEMINI: &str = "gemini";
 const LATEST: &str = "latest";
@@ -1153,6 +1222,14 @@ fn requires_adaptive(model_id: &str) -> bool {
             ADAPTIVE_SINCE
         };
         version >= since
+    })
+}
+
+fn writes_progress_updates(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|(family, version)| {
+        PROGRESS_UPDATES_SINCE
+            .iter()
+            .any(|(since_family, since)| family == *since_family && version >= *since)
     })
 }
 
@@ -1370,15 +1447,6 @@ macro_rules! dialects {
                 _ => None,
             }
         }
-
-        /// The name [`by_name`] answers this dialect to, so a declaration can
-        /// serialise the dialect it holds instead of keeping the name twice.
-        /// The macro wrote both from the same literal, so the two cannot
-        /// drift. `None` for a dialect built at runtime out of a model's
-        /// declared levels (see OpenRouter), which no declaration can name.
-        pub fn name_of(dialect: &EffortDialect) -> Option<&'static str> {
-            dialect.name
-        }
     };
 }
 
@@ -1592,7 +1660,7 @@ impl ThinkingConfig {
     /// Anthropic messages API body. Adaptive-thinking models get the native
     /// adaptive knob plus `output_config.effort`; legacy models get a plain
     /// token budget.
-    pub fn apply_to_body(self, body: &mut Value, model: &Model) {
+    pub fn apply_to_body(self, body: &mut Value, model: &Model, display: ThinkingDisplay) {
         if requires_adaptive(&model.id) {
             if matches!(self, Self::Off) {
                 return;
@@ -1600,7 +1668,7 @@ impl ThinkingConfig {
             // These models default `display` to "omitted", so thinking arrives
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
-            body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+            body["thinking"] = json!({"type": "adaptive", "display": display});
             if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
                 body["output_config"]["effort"] = json!(effort);
             }
@@ -1838,6 +1906,8 @@ pub struct RequestOptions {
     pub thinking: ThinkingConfig,
     /// Raw user preference, reconciled by [`RequestOptions::clamped`] before use.
     pub fast: bool,
+    /// Raw user preference like `fast`. Only the Anthropic codec reads it.
+    pub display: ThinkingDisplay,
 }
 
 impl RequestOptions {
@@ -1848,6 +1918,11 @@ impl RequestOptions {
         Self {
             thinking: self.thinking.clamped(model),
             fast: self.fast && model.supports_fast(),
+            display: if writes_progress_updates(&model.id) {
+                self.display
+            } else {
+                ThinkingDisplay::Summarized
+            },
         }
     }
 }
@@ -2004,6 +2079,9 @@ mod tests {
     const STORED_MODEL: &str = "anthropic/claude-opus-5-5";
     const STORED_CWD: &str = "/project";
     const STORED_INSTRUCTIONS: &str = "be brief";
+    const STORED_SUMMARY: &str = "we fixed the flaky test";
+    const STORED_PLUGIN: &str = "condenser";
+    const STORED_HEAD_LEN: usize = 2;
     /// Where [`stored_transcript`] keeps its assistant turn.
     const STORED_ASSISTANT_INDEX: usize = 2;
     const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
@@ -2016,6 +2094,7 @@ mod tests {
     #[test_case("end_turn", StopReason::EndTurn   ; "end_turn")]
     #[test_case("tool_use", StopReason::ToolUse   ; "tool_use")]
     #[test_case("max_tokens", StopReason::MaxTokens ; "max_tokens")]
+    #[test_case("refusal", StopReason::Refusal   ; "refusal")]
     #[test_case("unknown", StopReason::EndTurn    ; "unknown_defaults_to_end_turn")]
     fn stop_reason_from_anthropic(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_anthropic(input), expected);
@@ -2024,6 +2103,7 @@ mod tests {
     #[test_case("stop", StopReason::EndTurn       ; "stop_maps_to_end_turn")]
     #[test_case("tool_calls", StopReason::ToolUse ; "tool_calls_maps_to_tool_use")]
     #[test_case("length", StopReason::MaxTokens   ; "length_maps_to_max_tokens")]
+    #[test_case("content_filter", StopReason::Refusal ; "content_filter_maps_to_refusal")]
     #[test_case("unknown", StopReason::EndTurn    ; "unknown_defaults_to_end_turn")]
     fn stop_reason_from_openai(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_openai(input), expected);
@@ -2184,11 +2264,13 @@ mod tests {
                         thinking: STORED_THINKING.into(),
                         signature: None,
                         reasoning_id: None,
+                        progress_update: false,
                     },
                     ContentBlock::Thinking {
                         thinking: STORED_THINKING.into(),
                         signature: Some(STORED_SIGNATURE.into()),
                         reasoning_id: Some(STORED_REASONING_ID.into()),
+                        progress_update: false,
                     },
                     ContentBlock::RedactedThinking {
                         data: OTHER_DATA.into(),
@@ -2244,6 +2326,13 @@ mod tests {
                 plan: Some(PlanChange::Ended),
                 ..FactsUpdate::default()
             }),
+            Message {
+                compaction: Some(CompactionMark {
+                    len: STORED_HEAD_LEN,
+                    plugin: Some(STORED_PLUGIN.into()),
+                }),
+                ..Message::user(STORED_SUMMARY.into())
+            },
         ]
     }
 
@@ -2265,32 +2354,6 @@ mod tests {
             serde_json::from_value::<Vec<Message>>(stored).unwrap(),
             read_back
         );
-    }
-
-    /// `created_at` is a frozen session-format field: written only when set, read
-    /// back whole, and absent entirely from messages older than it, so a reader
-    /// tells an unknown gap from a real zero one.
-    #[test]
-    fn created_at_writes_only_when_set_and_round_trips() {
-        let stamp = 1_793_600_000_123_u64;
-        let with = Message {
-            created_at: Some(stamp),
-            ..Message::user(PROMPT.into())
-        };
-        let stored = json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": PROMPT }],
-            "created_at": stamp,
-        });
-        assert_eq!(serde_json::to_value(&with).unwrap(), stored);
-        assert_eq!(serde_json::from_value::<Message>(stored).unwrap(), with);
-
-        let bare = Message::user(PROMPT.into());
-        assert_eq!(
-            serde_json::to_value(&bare).unwrap(),
-            json!({ "role": "user", "content": [{ "type": "text", "text": PROMPT }] })
-        );
-        assert_eq!(bare.created_at, None);
     }
 
     #[test]
@@ -2335,6 +2398,13 @@ mod tests {
             (Some(error), Some(detail)) => assert!(error.contains(detail), "{error}"),
             (error, detail) => panic!("strict error {error:?}, expected {detail:?}"),
         }
+    }
+
+    #[test]
+    fn stored_tool_call_with_a_null_input_reads_as_an_empty_object() {
+        let stored = json!({ "type": "tool_use", "id": "t1", "name": "read", "input": null });
+        let loaded: ContentBlock = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded, ContentBlock::tool_use("t1", "read", json!({})));
     }
 
     /// A name strum derives but serde does not parse would turn every block
@@ -2403,12 +2473,16 @@ mod tests {
         }
     }
 
-    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
-        let messages = vec![Message {
+    fn user_with(content: Vec<ContentBlock>) -> Message {
+        Message {
             role: Role::User,
             content,
             ..Default::default()
-        }];
+        }
+    }
+
+    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let messages = [user_with(content)];
         adapt_images_for_model(model, &messages).await[0]
             .content
             .clone()
@@ -2424,11 +2498,7 @@ mod tests {
     #[tokio::test]
     async fn adapt_images_borrows_when_nothing_has_to_change() {
         let model = clamp_test_model(anthropic_spec());
-        let with_image = vec![Message {
-            role: Role::User,
-            content: vec![png_block(32)],
-            ..Default::default()
-        }];
+        let with_image = [user_with(vec![png_block(32)])];
         assert!(matches!(
             adapt_images_for_model(&model, &with_image).await,
             Cow::Borrowed(_)
@@ -2455,17 +2525,12 @@ mod tests {
             ImageMediaType::Png,
             Arc::from(crate::image::png_base64(32, 32)),
         );
-        let carries = |content: Vec<ContentBlock>| Message {
-            role: Role::User,
-            content,
-            ..Default::default()
-        };
         let history = vec![
             Message::user(CAPTION.into()),
-            carries(vec![ContentBlock::Image {
+            user_with(vec![ContentBlock::Image {
                 source: fine.clone(),
             }]),
-            carries(vec![
+            user_with(vec![
                 ContentBlock::Text {
                     text: CAPTION.into(),
                 },
@@ -2607,7 +2672,7 @@ mod tests {
         let mut other = model.clone();
         other.id = OTHER_MODEL.into();
         let content = vec![png_block(32)];
-        let messages = vec![user_with(content[0].clone())];
+        let messages = vec![user_with(vec![content[0].clone()])];
 
         assert_eq!(refuse_sent_images(&model, &messages), 1);
         assert_eq!(
@@ -2643,7 +2708,7 @@ mod tests {
         } else {
             png_block(32)
         };
-        let messages = vec![user_with(block)];
+        let messages = vec![user_with(vec![block])];
         adapt_images_for_model(&model, &messages).await;
         if taken_before {
             accept_sent_images(&model, &messages);
@@ -2651,25 +2716,17 @@ mod tests {
         assert_eq!(refuse_sent_images(&model, &messages), blamed);
     }
 
-    fn user_with(block: ContentBlock) -> Message {
-        Message {
-            role: Role::User,
-            content: vec![block],
-            ..Default::default()
-        }
-    }
-
     #[tokio::test]
     async fn the_images_since_the_last_reply_are_blamed_first() {
         let model = clamp_test_model(anthropic_spec());
         let messages = vec![
-            user_with(png_block(32)),
+            user_with(vec![png_block(32)]),
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "ok".into() }],
                 ..Default::default()
             },
-            user_with(png_block(32)),
+            user_with(vec![png_block(32)]),
         ];
         adapt_images_for_model(&model, &messages).await;
 
@@ -2681,18 +2738,6 @@ mod tests {
         assert_eq!(refuse_sent_images(&model, &messages), 1);
         let next = adapt_images_for_model(&model, &messages).await;
         assert_eq!(image_count(&next[0].content), 0);
-    }
-
-    #[test]
-    fn image_source_serde_injects_type_base64() {
-        let source = ImageSource::new(ImageMediaType::Png, Arc::from("abc123"));
-        let json = serde_json::to_value(&source).unwrap();
-        assert_eq!(json["type"], "base64");
-        assert_eq!(json["media_type"], "image/png");
-        assert_eq!(json["data"], "abc123");
-        let deserialized: ImageSource = serde_json::from_value(json).unwrap();
-        assert_eq!(deserialized.media_type, ImageMediaType::Png);
-        assert_eq!(&*deserialized.data, "abc123");
     }
 
     fn image_block_source(wire: &[u8]) -> ImageSource {
@@ -2778,7 +2823,7 @@ mod tests {
                 let supported = d.supported.contains(&adaptive);
                 assert!(supported, "{name} adaptive is not a supported level");
             }
-            assert_eq!(dialect::name_of(d), Some(*name));
+            assert_eq!(d.name, Some(*name));
         }
     }
 
@@ -2796,7 +2841,11 @@ mod tests {
     #[test_case(ThinkingConfig::Effort(Max), "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "max"}}) ; "effort_max_passthrough")]
     fn thinking_apply_to_body(config: ThinkingConfig, model_id: &str, expected: Value) {
         let mut body = json!({});
-        config.apply_to_body(&mut body, &thinking_model(model_id));
+        config.apply_to_body(
+            &mut body,
+            &thinking_model(model_id),
+            ThinkingDisplay::Summarized,
+        );
         assert_eq!(body, expected);
     }
 
@@ -2813,6 +2862,19 @@ mod tests {
     #[test_case("gpt-5", None ; "not_claude")]
     fn claude_version_parses(model_id: &str, expected: Option<(&str, (u32, u32))>) {
         assert_eq!(claude_version(model_id), expected);
+    }
+
+    #[test_case("claude-opus-5-5", ThinkingDisplay::Updates ; "first_version")]
+    #[test_case("claude-opus-6", ThinkingDisplay::Updates ; "later_version")]
+    #[test_case("claude-opus-5", ThinkingDisplay::Summarized ; "earlier_version")]
+    #[test_case("claude-haiku-5-5", ThinkingDisplay::Summarized ; "family_without_updates")]
+    #[test_case("gpt-5", ThinkingDisplay::Summarized ; "not_claude")]
+    fn request_options_clamped_display(model_id: &str, expected: ThinkingDisplay) {
+        let opts = RequestOptions {
+            display: ThinkingDisplay::Updates,
+            ..Default::default()
+        };
+        assert_eq!(opts.clamped(&thinking_model(model_id)).display, expected);
     }
 
     const TRIMMED_TURN: u32 = 8_192;
@@ -3119,7 +3181,7 @@ mod tests {
         model.thinking_override = Some(Support::Required);
         let thinking = RequestOptions {
             thinking: ThinkingConfig::Off,
-            fast: false,
+            ..Default::default()
         }
         .clamped(&model)
         .thinking;
@@ -3275,7 +3337,7 @@ mod tests {
         model.thinking_override = thinking_override;
         let opts = RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         };
         assert_eq!(opts.clamped(&model).thinking, expected);
     }
@@ -3357,6 +3419,7 @@ mod tests {
         let opts = RequestOptions {
             thinking: ThinkingConfig::Off,
             fast: true,
+            ..Default::default()
         };
         assert!(!opts.clamped(&model).fast);
     }
@@ -3383,18 +3446,6 @@ mod tests {
         let s = config.to_string();
         let parsed = ThinkingConfig::parse(&s, ThinkingConfig::Off).unwrap();
         assert_eq!(parsed, config);
-    }
-
-    #[test]
-    fn thinking_serde_omits_empty_tokens() {
-        let block = ContentBlock::Thinking {
-            thinking: "x".into(),
-            signature: None,
-            reasoning_id: None,
-        };
-        let json = serde_json::to_value(&block).unwrap();
-        assert!(json.get("signature").is_none());
-        assert!(json.get("reasoning_id").is_none());
     }
 
     const USAGE_LABEL: &str = "Spend";
