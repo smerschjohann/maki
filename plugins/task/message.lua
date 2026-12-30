@@ -2,8 +2,9 @@
 
 local DESCRIPTION =
   [[Message a running background subagent by id, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
-Set interrupt only when it must act now: it cuts the current step, running tools included.]]
-local ID_DESCRIPTION = "Task id from its receipt. A batch's id reaches every subagent in it"
+The call needs both id and message. Set interrupt only when it must act now: it cuts the current step, running tools included.]]
+local ID_DESCRIPTION =
+  "Task id, the <id> of the '(task <id>)' tag shown when the task moved to the background. A batch's id reaches every subagent in it"
 local MESSAGE_DESCRIPTION = "What the subagent should know or do"
 local INTERRUPT_DESCRIPTION = "Cut the current step short"
 local QUEUED = "Message queued for %s."
@@ -19,9 +20,9 @@ maki.api.register_tool({
     required = { "id", "message" },
     additionalProperties = false,
     properties = {
-      id = { type = "string", description = ID_DESCRIPTION },
-      message = { type = "string", description = MESSAGE_DESCRIPTION },
-      interrupt = { type = "boolean", description = INTERRUPT_DESCRIPTION },
+      { name = "id", type = "string", description = ID_DESCRIPTION },
+      { name = "message", type = "string", description = MESSAGE_DESCRIPTION },
+      { name = "interrupt", type = "boolean", description = INTERRUPT_DESCRIPTION },
     },
   },
   header = function(input)

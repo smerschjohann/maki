@@ -11,7 +11,10 @@ use color_eyre::eyre::Context;
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
+use maki_config::{
+    Config, PermissionsConfig, ProjectConfig, install_model_settings, load_env_files,
+    load_permissions,
+};
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
 use maki_storage::StateDir;
@@ -79,11 +82,11 @@ fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     command::discover_commands(cwd)
 }
 
+/// Without its permissions, see [`with_permissions`].
 fn load_config(
     plugin_host: &PluginHost,
     cli: &Cli,
     init_files: InitFiles,
-    project_config: &ProjectConfig,
     names: &super::KnownNames<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Config> {
@@ -95,34 +98,57 @@ fn load_config(
         .unwrap_or_default()
         .into_config(&names(plugin_host)?)
         .context("invalid config")?;
-    config.permissions = load_permissions(project_config);
-
-    if cli.yolo || config.always_yolo {
-        config.permissions.yolo = true;
-    }
     cli.apply_tool_flags(&mut config.agent)?;
     // A turn cap would cut an interactive session short, so
     // `Cli::check_run_path_flags` already refused it outside `-p` and SDK mode.
     config.agent.max_turns = cli.max_turns;
     config.agent.max_budget_usd = cli.max_budget_usd;
     config.validate()?;
+    install_model_settings(
+        config.context_window,
+        config.provider.model_defaults.clone(),
+    );
     Ok(config)
 }
 
+/// Also says whether it fell back.
 fn config_or_fallback(
     loaded: Result<Config>,
     fallback: Option<Config>,
     warnings: &mut Vec<String>,
-) -> Result<Config> {
+) -> Result<(Config, bool)> {
     match (loaded, fallback) {
-        (Ok(config), _) => Ok(config),
+        (Ok(config), _) => Ok((config, false)),
         (Err(e), Some(last_good)) => {
             warnings.push(format!("{CONFIG_FALLBACK_WARNING}: {e:#}"));
-            Ok(last_good)
+            Ok((last_good, true))
         }
         (Err(e), None) => Err(e),
     }
 }
+
+/// The rules are read again for the last good config too. One the user removed since
+/// would count again there, and a deny added since would not. `last_good` is what
+/// counted until a `/reload`, and `None` at the start.
+///
+/// Whoever hears that the last good config goes on relies on its denies, so there a
+/// mistake keeps them too. After any other `/reload` a removed deny has to go.
+fn with_permissions(
+    (mut config, fell_back): (Config, bool),
+    last_good: Option<PermissionsConfig>,
+    cli: &Cli,
+    project_config: &ProjectConfig,
+) -> Config {
+    let mut read = load_permissions(project_config);
+    read.is_incomplete |= fell_back && !read.faults.is_empty();
+    config.permissions = match last_good {
+        Some(last_good) => read.keeping_denies_of(last_good),
+        None => read,
+    };
+    config.permissions.yolo = cli.yolo || config.always_yolo;
+    config
+}
+
 /// What every generation is built from, unchanged for the life of the process.
 struct Launch<'a> {
     cli: &'a Cli,
@@ -148,6 +174,9 @@ async fn build_stack(
     .context("initialize lua plugin host")?;
 
     let (fallback_config, fallback_model) = fallback.unzip();
+    let last_permissions = fallback_config
+        .as_ref()
+        .map(|config| config.permissions.clone());
     let (mut config, mut warnings) = super::load_plugins(
         &mut plugin_host,
         cli.no_plugins,
@@ -163,11 +192,17 @@ async fn build_stack(
                 host,
                 cli,
                 InitFiles::resolve(&trust.project_config, cli.no_plugins),
-                &trust.project_config,
                 names,
                 warnings,
             );
-            config_or_fallback(loaded, fallback_config, warnings)
+            let loaded = config_or_fallback(loaded, fallback_config, warnings)?;
+            let project_config = &trust.project_config;
+            Ok(with_permissions(
+                loaded,
+                last_permissions,
+                cli,
+                project_config,
+            ))
         },
     )
     .await?;
@@ -206,11 +241,21 @@ async fn build_stack(
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
-/// and the only step left here is the TUI-only one: an explicit `--model` is a
-/// choice about the session being opened, and a session's own spec is what
-/// every later switch reads.
-fn open_tab(resolved: Resolved, model: &str, explicit_model: bool, cwd: &str) -> OpenSession {
+/// and only the TUI-only steps are left here. Prompts still queued wait for the
+/// user, but with `--exit-on-done` nobody is there to press Enter, and maki
+/// would never exit. An explicit `--model` is a choice about the session being
+/// opened, and a session's own spec is what every later switch reads.
+fn open_tab(
+    resolved: Resolved,
+    model: &str,
+    explicit_model: bool,
+    exit_on_done: bool,
+    cwd: &str,
+) -> OpenSession {
     let mut tab = resolved.into_session(model, cwd);
+    if !exit_on_done {
+        tab.hold_queued_prompts();
+    }
     if explicit_model {
         tab.session.set_model(model.to_owned());
     }
@@ -374,6 +419,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     if cli.is_sdk_mode() || cli.print {
         for warning in startup_warnings
             .iter()
+            .chain(&stack.config.permissions.faults)
             .chain(&provider_scripts::startup_warning())
         {
             eprintln!("warning: {warning}");
@@ -403,6 +449,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             timeouts,
+            state_dir: storage.clone(),
             prompt_slots,
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
@@ -414,7 +461,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         .context("run sdk mode")?;
         drop(stack.plugin_host);
         teardown.join();
-        interrupt.exit_if_caught();
+        interrupt.exit_if_caught().await;
         return Ok(());
     }
 
@@ -423,7 +470,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         let timeouts = stack.timeouts();
         let background_wait = cli.background_wait();
         let host_prompt = cli.host_prompt();
-        let interrupt = crate::print::run(crate::print::PrintParams {
+        let finished = crate::print::run(crate::print::PrintParams {
             model: stack.model,
             prompt: cli.initial_prompt,
             image_paths: cli.images,
@@ -432,6 +479,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             timeouts,
+            state_dir: storage.clone(),
             lua_handle: stack.plugin_host.event_handle(),
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
@@ -446,7 +494,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         .context("run print mode")?;
         drop(stack.plugin_host);
         teardown.join();
-        interrupt.exit_if_caught();
+        finished.exit_if_failed().await;
         return Ok(());
     }
 
@@ -454,12 +502,14 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         resolved,
         &stack.model.spec(),
         cli.model.is_some(),
+        cli.exit_on_done,
         &cwd_str,
     )];
     let mut focused = 0;
     let mut handed_over = Vec::new();
     let mut warnings = startup_warnings;
     let mut initial_prompt = read_initial_prompt(cli.initial_prompt.take())?;
+    let mut pick_session = matches!(cli.resume, Some(None));
     let launch = Launch {
         cli: &cli,
         cwd: &cwd,
@@ -469,8 +519,14 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
 
     loop {
         for OpenSession { session, .. } in &mut tabs {
+            // Seeding is idempotent apart from a level the user picked, and
+            // `seed` leaves that alone, so a tab that has not spoken yet can be
+            // seeded on every pass without a set of the ones already done.
             if session.messages().is_empty() {
-                stack.config.session_defaults.seed(&mut session.meta);
+                stack
+                    .config
+                    .session_defaults
+                    .seed(&mut session.meta, &session.model);
             }
         }
 
@@ -489,15 +545,18 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 startup_notice: notice.take(),
                 // The scripts are read per run: plugins have just (re)loaded,
                 // and a script one of them now replaces is no longer worth a
-                // word. An alert, not a status-bar flash: both say where the
-                // user's files are, and a 1.5s flash is too short to read.
+                // word. An alert, not a status-bar flash: all of them say where
+                // the user's files are, and a 1.5s flash is too short to read.
                 startup_alert: [legacy_notice.take(), provider_scripts::startup_warning()]
                     .into_iter()
                     .flatten()
+                    .chain(stack.config.permissions.faults.iter().cloned())
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
+                pick_session: std::mem::take(&mut pick_session),
                 storage: storage.clone(),
                 config: stack.config.agent.clone(),
                 ui_config: stack.config.ui.clone(),
+                session_defaults: stack.config.session_defaults,
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
                 permissions: Arc::new(maki_agent::permissions::PermissionManager::new(
@@ -549,8 +608,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                     "plugin host and teardown joined"
                 );
                 if code != 0 {
-                    maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
-                    std::process::exit(code);
+                    crate::exit(code).await;
                 }
                 return Ok(());
             }
@@ -608,8 +666,11 @@ mod tests {
     use clap::Parser;
     use color_eyre::eyre::eyre;
     use maki_agent::tools::ToolRegistry;
-    use maki_config::RawConfig;
+    use maki_config::{DefaultEffect, Effect, PROJECT_DIR, PermissionRule, RawConfig, ToolKey};
     use maki_providers::Message;
+    use maki_providers::test_support::isolated_home;
+    use maki_storage::id::MakiId;
+    use maki_storage::paths;
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
     use std::fs;
@@ -622,6 +683,7 @@ mod tests {
     const STORED_SPEC: &str = "zai/glm-4.6";
     const CWD: &str = "/project";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
+    const QUEUED_PROMPT: &str = "the prompt it never got to";
 
     fn no_names(_: &PluginHost) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -683,9 +745,11 @@ mod tests {
         last_good.session_defaults.fast = true;
         let mut warnings = Vec::new();
 
-        let config = config_or_fallback(Err(eyre!("boom")), Some(last_good), &mut warnings)
-            .expect("fallback config");
+        let (config, fell_back) =
+            config_or_fallback(Err(eyre!("boom")), Some(last_good), &mut warnings)
+                .expect("fallback config");
 
+        assert!(fell_back);
         assert!(config.session_defaults.fast);
         assert_eq!(warnings.len(), 1);
         assert!(
@@ -693,6 +757,72 @@ mod tests {
             "{warnings:?}"
         );
         assert!(warnings[0].contains("boom"), "{warnings:?}");
+    }
+
+    /// The config is a new one here, as after a `/reload` with an `init.lua` that loads.
+    /// A file that cannot be read now does not say that its denies are gone. Nor does a
+    /// mistake while the last good config goes on.
+    #[test_case(false, "[bash]\ndeny = [\"rm *\"]\n", &[(Effect::Deny, "rm *")] ; "the_file_of_now_counts")]
+    #[test_case(false, "", &[] ; "a_removed_rule_is_gone")]
+    #[test_case(false, "[bash\n", &[(Effect::Deny, "mv *")] ; "a_broken_file_takes_no_deny_away")]
+    #[test_case(false, "[bash]\ndeny = 5\n", &[] ; "a_mistake_keeps_no_removed_deny")]
+    #[test_case(true, "", &[] ; "a_removed_rule_is_gone_from_the_last_good_config")]
+    #[test_case(true, "[bash]\ndeny = 5\n", &[(Effect::Deny, "mv *")] ; "a_wrong_value_beside_a_broken_init_lua")]
+    #[test_case(true, "[bash]\ndenny = [\"mv *\"]\n", &[(Effect::Deny, "mv *")] ; "a_misspelled_key_beside_a_broken_init_lua")]
+    fn a_reload_goes_by_the_rules_of_now(
+        fell_back: bool,
+        content: &str,
+        expected: &[(Effect, &str)],
+    ) {
+        let dir = tempdir().expect("tempdir");
+        let maki_dir = dir.path().join(PROJECT_DIR);
+        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
+        fs::write(maki_dir.join("permissions.toml"), content).expect("write permissions");
+        let project = project::resolve_noninteractive(dir.path(), TrustMode::Session);
+        let mut last_good = PermissionsConfig::default();
+        let old = [(Effect::Allow, "git *"), (Effect::Deny, "mv *")];
+        let old = old.map(|(effect, scope)| PermissionRule {
+            tool: ToolKey::native("bash"),
+            scope: Some(scope.to_owned()),
+            effect,
+        });
+        last_good.rules = old.to_vec();
+
+        let cli = Cli::parse_from(["maki", "--yolo"]);
+        let config = with_permissions(
+            (test_config(), fell_back),
+            Some(last_good),
+            &cli,
+            &project.project_config,
+        );
+
+        let rules = config.permissions.rules.iter();
+        let rules = rules.map(|rule| (rule.effect, rule.scope.as_deref().unwrap_or_default()));
+        assert_eq!(rules.collect::<Vec<_>>(), expected);
+        assert!(config.permissions.yolo);
+    }
+
+    /// Nothing counted before, so the file of a repository that does not parse must not
+    /// make `maki -p` refuse what the user allows for all.
+    #[test]
+    fn a_broken_file_at_the_start_leaves_the_default_alone() {
+        const FILE: &str = "permissions.toml";
+        let home = isolated_home();
+        let global = paths::config_dir().expect("config dir");
+        let maki_dir = home.path().join("repo").join(PROJECT_DIR);
+        for (dir, content) in [(&global, "default = \"allow\"\n"), (&maki_dir, "[bash\n")] {
+            fs::create_dir_all(dir).expect("mkdir");
+            fs::write(dir.join(FILE), content).expect("write permissions");
+        }
+        let project =
+            project::resolve_noninteractive(&home.path().join("repo"), TrustMode::Session);
+
+        let cli = Cli::parse_from(["maki"]);
+        let loaded = (test_config(), false);
+        let config = with_permissions(loaded, None, &cli, &project.project_config);
+
+        assert_eq!(config.permissions.default, DefaultEffect::Allow);
+        assert_eq!(config.permissions.faults.len(), 1);
     }
 
     #[test]
@@ -730,7 +860,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::Disabled,
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         )
@@ -771,7 +900,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         ) {
@@ -782,19 +910,13 @@ mod tests {
         plugin_host.begin_shutdown();
     }
 
-    /// A session's recorded spec is the single source of truth for the model
-    /// its tab runs on, so both directions matter. An explicit `--model` used
-    /// to be ignored on a resumed session, and without one the startup default
-    /// must not overwrite the recorded spec, or per tab models die on every
-    /// restart.
-    #[test_case(false, STORED_SPEC ; "a resumed tab keeps its own spec")]
-    #[test_case(true, STARTUP_SPEC ; "explicit model wins over a resumed spec")]
-    fn explicit_model_overrides_only_a_resumed_spec(explicit_model: bool, expected_spec: &str) {
+    fn resumed_session(explicit_model: bool, exit_on_done: bool) -> (MakiId, AppSession) {
         let dir = tempdir().expect("tempdir");
         let storage = StateDir::from_path(dir.path().join("state"));
         let cwd = dir.path().to_string_lossy().into_owned();
         let mut stored = AppSession::new(STORED_SPEC, &cwd);
         stored.push_message(Message::user(STORED_MESSAGE.to_owned()));
+        stored.meta.queued_messages = vec![QUEUED_PROMPT.to_owned()];
         let stored_id = stored.id;
         stored
             .save(
@@ -804,8 +926,36 @@ mod tests {
             .expect("write session to disk");
         let resolved = resume::resolve(&Cli::parse_from(["maki", "-c"]), &cwd, &storage)
             .expect("continue resolves");
+        let session = open_tab(resolved, STARTUP_SPEC, explicit_model, exit_on_done, &cwd).session;
+        (stored_id, session)
+    }
 
-        let session = open_tab(resolved, STARTUP_SPEC, explicit_model, &cwd).session;
+    #[test]
+    fn a_resumed_tab_does_not_send_its_queue() {
+        let (_, session) = resumed_session(false, false);
+
+        assert!(session.meta.queued_messages.is_empty());
+        let draft = session.meta.input_draft.as_deref().map(str::trim_end);
+        assert_eq!(draft, Some(QUEUED_PROMPT));
+    }
+
+    #[test]
+    fn exit_on_done_still_sends_the_queue() {
+        let (_, session) = resumed_session(false, true);
+
+        assert_eq!(session.meta.queued_messages, [QUEUED_PROMPT]);
+        assert_eq!(session.meta.input_draft, None);
+    }
+
+    /// A session's recorded spec is the single source of truth for the model
+    /// its tab runs on, so both directions matter. An explicit `--model` used
+    /// to be ignored on a resumed session, and without one the startup default
+    /// must not overwrite the recorded spec, or per tab models die on every
+    /// restart.
+    #[test_case(false, STORED_SPEC ; "a resumed tab keeps its own spec")]
+    #[test_case(true, STARTUP_SPEC ; "explicit model wins over a resumed spec")]
+    fn explicit_model_overrides_only_a_resumed_spec(explicit_model: bool, expected_spec: &str) {
+        let (stored_id, session) = resumed_session(explicit_model, false);
 
         assert_eq!(session.id, stored_id);
         assert_eq!(
@@ -828,7 +978,7 @@ mod tests {
         let storage = StateDir::from_path(dir.path().join("state"));
         let resolved = Resolved::fresh(&storage);
         let id = resolved.id.id();
-        let session = open_tab(resolved, STARTUP_SPEC, false, CWD).session;
+        let session = open_tab(resolved, STARTUP_SPEC, false, false, CWD).session;
 
         assert_eq!(session.id, id);
         assert!(session.messages().is_empty());

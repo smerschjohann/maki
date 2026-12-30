@@ -161,7 +161,7 @@ impl HeadlessSnapshot {
         // run's Done, and the session must stay idle until the next prompt.
         // Sdk mode runs many turns and no driver has to remember to clear a
         // flag between them.
-        if envelope.subagent.is_none() {
+        if envelope.is_chat_turn() {
             totals.working = !matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
         }
         // Each run ending carries that run's whole bill, subagents and
@@ -280,6 +280,8 @@ mod tests {
             subsidised_list_cost: None,
             context_size: Some(context_size),
             context_window: WINDOW,
+            duration_ms: 0,
+            ttft_ms: None,
         })))
     }
 
@@ -416,8 +418,16 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: Some(SUB_SIZE),
                 context_window: SUB_WINDOW,
+                duration_ms: 0,
+                ttft_ms: None,
             },
         ))));
+
+        // A moved task hands its transcript to the chat with no subagent tag.
+        snapshot.observe(&envelope(AgentEvent::SubagentHistory {
+            tool_use_id: SUB_TASK.to_owned(),
+            messages: Vec::new(),
+        }));
 
         let totals = lock(&snapshot.0);
         assert!(!totals.working, "nothing prompts, the session stays idle");

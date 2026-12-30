@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
@@ -33,15 +34,11 @@ const UNATTENDED_RUN_ID: u64 = 0;
 static LIVE_SESSIONS: LazyLock<Mutex<HashMap<MakiId, Weak<LiveSession>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Subagent mailboxes by task id, so a plugin that only sees the id in an
-/// event can reach one. The session that opened the task guards it.
-static LIVE_TASKS: LazyLock<Mutex<HashMap<String, TaskEntry>>> =
+/// Subagent mailboxes by the session that opened the task and the task id, so a
+/// plugin that only sees the id in an event can reach one. Another session can
+/// have a task of the same id.
+static LIVE_TASKS: LazyLock<Mutex<HashMap<(MakiId, String), SessionMailbox>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-struct TaskEntry {
-    parent: MakiId,
-    mailbox: SessionMailbox,
-}
 
 /// Every frontend registers the mailbox, but only an interactive agent loop
 /// publishes a seed. The seed is held weakly, so it dies with its loop. The
@@ -65,6 +62,8 @@ struct LiveSession {
 struct Mailbox {
     pending: VecDeque<Message>,
     wake: bool,
+    /// The run [`Self::wake`] asked for was sent, and has yet to land the notices.
+    claimed: bool,
     /// Compaction a plugin queued. Notice drains leave it alone.
     compact: Option<CompactRequest>,
     outstanding: Vec<String>,
@@ -73,9 +72,13 @@ struct Mailbox {
 }
 
 /// A compaction a plugin queued through `maki.session.request_compact`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CompactRequest {
     pub instructions: Option<String>,
+    /// Already deferred once, so the next gate compacts. It rides the request
+    /// and not the gauge, so another compaction landing in between cannot
+    /// leave a stale bit behind.
+    pub deferred: bool,
 }
 
 /// How a notice names a task: its tool, plus the call's summary when that
@@ -157,6 +160,7 @@ impl Mailbox {
 
     fn take(&mut self) -> Vec<Message> {
         self.wake = false;
+        self.claimed = false;
         self.pending.drain(..).collect()
     }
 
@@ -388,47 +392,40 @@ impl SessionMailbox {
         display: Option<&str>,
         wake: bool,
     ) -> Result<(), MailboxError> {
-        let tasks = lock(&LIVE_TASKS);
-        let entry = tasks
-            .get(task_id)
-            .filter(|entry| entry.parent == session_id)
-            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry
-            .mailbox
+        Self::of_task(session_id, task_id)?
             .change(|state| state.push(observation(text, display), wake));
         Ok(())
     }
 
+    fn of_task(session_id: MakiId, task_id: &str) -> Result<Self, MailboxError> {
+        lock(&LIVE_TASKS)
+            .get(&(session_id, task_id.to_owned()))
+            .cloned()
+            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))
+    }
+
     /// Makes `task_id` reachable through [`Self::notify_task`].
     pub fn track_task(&self, task_id: &str, parent: MakiId) {
-        lock(&LIVE_TASKS).insert(
-            task_id.to_owned(),
-            TaskEntry {
-                parent,
-                mailbox: self.clone(),
-            },
-        );
+        lock(&LIVE_TASKS).insert((parent, task_id.to_owned()), self.clone());
     }
 
     /// Drops the entry only while it is this mailbox's: siblings can share a task id.
     pub fn untrack_task(&self, task_id: &str) {
-        let mut tasks = lock(&LIVE_TASKS);
-        if tasks
-            .get(task_id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.mailbox.live, &self.live))
-        {
-            tasks.remove(task_id);
-        }
+        lock(&LIVE_TASKS)
+            .retain(|(_, id), mailbox| id != task_id || !Arc::ptr_eq(&mailbox.live, &self.live));
     }
 
     /// Queues a compaction for `session_id`. A running agent applies it
-    /// between turns, an idle one at the start of its next run. While one
-    /// sits unclaimed, a repeat request fails.
+    /// before its next model request, an idle one right away. While one sits
+    /// unclaimed, a repeat request fails.
     pub fn request_compact(
         session_id: MakiId,
         instructions: Option<String>,
     ) -> Result<(), MailboxError> {
-        Self::open(session_id)?.queue_compact(CompactRequest { instructions })
+        Self::open(session_id)?.queue_compact(CompactRequest {
+            instructions,
+            deferred: false,
+        })
     }
 
     /// [`Self::request_compact`] for a live subagent of `session_id`, whose
@@ -438,30 +435,64 @@ impl SessionMailbox {
         task_id: &str,
         instructions: Option<String>,
     ) -> Result<(), MailboxError> {
-        let tasks = lock(&LIVE_TASKS);
-        let entry = tasks
-            .get(task_id)
-            .filter(|entry| entry.parent == session_id)
-            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry.mailbox.queue_compact(CompactRequest { instructions })
+        Self::of_task(session_id, task_id)?.queue_compact(CompactRequest {
+            instructions,
+            deferred: false,
+        })
     }
 
     fn queue_compact(&self, request: CompactRequest) -> Result<(), MailboxError> {
-        let mut mailbox = lock(&self.live.mailbox);
-        if mailbox.closed {
-            return Err(MailboxError::Session(self.session_id));
-        }
-        if mailbox.compact.is_some() {
-            return Err(MailboxError::AlreadyPending);
-        }
-        mailbox.compact = Some(request);
-        Ok(())
+        self.change(|mailbox| {
+            if mailbox.closed {
+                return Err(MailboxError::Session(self.session_id));
+            }
+            if mailbox.compact.is_some() {
+                return Err(MailboxError::AlreadyPending);
+            }
+            mailbox.compact = Some(request);
+            Ok(())
+        })
     }
 
     /// Takes the pending compaction request. One taker wins, so a host and
     /// a run cannot compact twice.
     pub fn take_compact(&self) -> Option<CompactRequest> {
         lock(&self.live.mailbox).compact.take()
+    }
+
+    /// The last thing a session asks before it ends: under one lock, takes the
+    /// queued request or closes the mailbox, so a request made after this
+    /// fails with [`MailboxError::Session`] instead of vanishing.
+    pub fn take_compact_or_close(&self) -> Option<CompactRequest> {
+        let mut mailbox = lock(&self.live.mailbox);
+        let request = mailbox.compact.take();
+        mailbox.closed |= request.is_none();
+        request
+    }
+
+    /// Drops the queued request. Called when a compaction lands, because that
+    /// compaction answers the request, whatever asked for it.
+    pub fn settle_compact(&self) {
+        lock(&self.live.mailbox).compact = None;
+    }
+
+    /// Puts a taken request back, unless a newer one arrived meanwhile.
+    pub fn requeue_compact(&self, request: CompactRequest) {
+        self.change(|mailbox| {
+            mailbox.compact.get_or_insert(request);
+        });
+    }
+
+    /// Waits for a queued compaction and takes it. Cancel safe: the take and
+    /// the return happen in one poll.
+    pub async fn next_compact(&self) -> CompactRequest {
+        loop {
+            let notified = self.live.changed.notified();
+            if let Some(request) = self.take_compact() {
+                return request;
+            }
+            notified.await;
+        }
     }
 
     /// The mailbox of a live session, never a new one.
@@ -482,12 +513,20 @@ impl SessionMailbox {
         lock(&self.live.mailbox).take()
     }
 
-    pub fn claim_wake(&self) -> Vec<Message> {
+    /// Whether a run has to start for the notices. They stay queued until that
+    /// run lands them, so one that is cut before that loses none.
+    pub fn claim_wake(&self) -> bool {
         let mut mailbox = lock(&self.live.mailbox);
-        if !mailbox.wake {
-            return Vec::new();
-        }
-        mailbox.take()
+        let wakes = mem::take(&mut mailbox.wake);
+        mailbox.claimed |= wakes;
+        wakes
+    }
+
+    /// The host ends under the run [`Self::claim_wake`] was asked for. If that
+    /// run never landed the notices, they start one again for whoever takes the
+    /// mailbox over.
+    pub fn give_back_wake(&self) {
+        self.change(|state| state.wake |= mem::take(&mut state.claimed));
     }
 
     /// The model holds a receipt for `id` and waits for its result. `false`
@@ -551,6 +590,7 @@ impl SessionMailbox {
                 .pending
                 .retain(|notice| notice.answered().is_none_or(|settled| settled.task != id));
             state.wake &= !state.pending.is_empty();
+            state.claimed &= !state.pending.is_empty();
         });
     }
 
@@ -799,6 +839,7 @@ mod tests {
     use std::fs;
 
     use futures::FutureExt;
+    use maki_config::ThinkingDisplay;
     use maki_providers::{ContentBlock, Role, ThinkingConfig};
     use test_case::test_case;
 
@@ -809,6 +850,7 @@ mod tests {
     const CHAT_OPTS: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Adaptive,
         fast: true,
+        display: ThinkingDisplay::Summarized,
     };
     const PLAN_FILE: &str = "/tmp/plan.md";
     const EDITED_FILE: &str = "foo.rs";
@@ -868,7 +910,7 @@ mod tests {
             ["first", "second"]
         );
         assert!(messages.iter().all(Message::is_observation));
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
     }
 
     #[test]
@@ -877,23 +919,24 @@ mod tests {
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "built".into(), None, false).unwrap();
 
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         assert_eq!(mailbox.drain().len(), 1);
     }
 
     #[test]
-    fn waking_notification_claims_all_pending_messages() {
+    fn a_claimed_wake_leaves_every_message_to_its_run() {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "quiet".into(), None, false).unwrap();
         SessionMailbox::notify(id, "wake".into(), None, true).unwrap();
 
-        let messages = mailbox.claim_wake();
+        assert!(mailbox.claim_wake());
+        assert!(!mailbox.claim_wake());
+        let messages = mailbox.drain();
         assert_eq!(
             messages.iter().map(text).collect::<Vec<_>>(),
             ["quiet", "wake"]
         );
-        assert!(mailbox.drain().is_empty());
     }
 
     #[test]
@@ -1009,8 +1052,30 @@ mod tests {
         );
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
 
-        assert_eq!(text(&mailbox.claim_wake()[0]), NOTICE_BODY);
+        assert!(mailbox.claim_wake());
+        assert_eq!(mailbox.unsettled(), [TASK_ID]);
+
+        assert_eq!(text(&mailbox.drain()[0]), NOTICE_BODY);
         assert!(mailbox.unsettled().is_empty());
+    }
+
+    #[test_case(|_| {}, true ; "never_landed")]
+    #[test_case(|mailbox| drop(mailbox.drain()), false ; "landed")]
+    #[test_case(|mailbox| mailbox.forget(TASK_ID), false ; "forgotten")]
+    fn a_wake_given_back_starts_a_run_for_what_never_landed(
+        meanwhile: fn(&SessionMailbox),
+        wakes: bool,
+    ) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        mailbox.settle(TASK_ID, result(true));
+        assert!(mailbox.claim_wake());
+        meanwhile(&mailbox);
+        SessionMailbox::notify(mailbox.session_id(), QUIET_NOTICE.into(), None, false).unwrap();
+
+        mailbox.give_back_wake();
+
+        assert_eq!(mailbox.claim_wake(), wakes);
     }
 
     #[test_case(true ; "forgotten")]
@@ -1046,7 +1111,8 @@ mod tests {
 
         assert!(mailbox.report_part(TASK_ID, result(true).unwrap()));
 
-        let part = mailbox.claim_wake().remove(0);
+        assert!(mailbox.claim_wake());
+        let part = mailbox.drain().remove(0);
         assert_eq!(
             part.answers,
             Some(TaskAnswer::Part(settled(TASK_ID, TaskEnd::Finished)))
@@ -1071,7 +1137,7 @@ mod tests {
 
         mailbox.forget(TASK_ID);
 
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         assert!(mailbox.next_wake().await.is_none());
     }
 
@@ -1127,7 +1193,7 @@ mod tests {
         mailbox.restore_lost(&stored, &[]);
 
         assert_eq!(mailbox.unsettled(), [TASK_ID, OTHER_TASK_ID]);
-        assert!(mailbox.claim_wake().is_empty(), "{LOST_IS_QUIET}");
+        assert!(!mailbox.claim_wake(), "{LOST_IS_QUIET}");
         let lost = mailbox.drain();
         assert_eq!(lost.len(), 1);
         assert!(text(&lost[0]).contains(OTHER_TASK_ID));
@@ -1147,7 +1213,7 @@ mod tests {
 
         assert_eq!(mailbox.outstanding(), 0);
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
-        assert!(mailbox.claim_wake().is_empty(), "{LOST_IS_QUIET}");
+        assert!(!mailbox.claim_wake(), "{LOST_IS_QUIET}");
         let lost = mailbox.drain();
         assert_eq!(lost.len(), 1);
         assert!(text(&lost[0]).ends_with(LOST_NOTICE_BODY));
@@ -1336,6 +1402,25 @@ mod tests {
         newer.untrack_task(&task_id);
     }
 
+    #[test]
+    fn a_task_is_reached_beside_one_of_the_same_id_in_another_session() {
+        let task_id = MakiId::generate().to_string();
+        let [first, second] = [(); 2].map(|()| {
+            let parent = MakiId::generate();
+            let subagent = SessionMailbox::register(MakiId::generate());
+            subagent.track_task(&task_id, parent);
+            (parent, subagent)
+        });
+
+        SessionMailbox::notify_task(first.0, &task_id, NOTICE_BODY.into(), None, false).unwrap();
+        second.1.untrack_task(&task_id);
+        SessionMailbox::request_compact_task(first.0, &task_id, None).unwrap();
+
+        assert_eq!(text(&first.1.drain().remove(0)), NOTICE_BODY);
+        assert!(first.1.take_compact().is_some());
+        first.1.untrack_task(&task_id);
+    }
+
     #[test_case(false ; "never tracked")]
     #[test_case(true ; "untracked")]
     fn notify_task_rejects_a_task_it_cannot_reach(tracked: bool) {
@@ -1388,7 +1473,7 @@ mod tests {
         drop(owned);
         assert!(AgentSeed::live(id).is_none());
         SessionMailbox::notify(id, "built".into(), None, true).unwrap();
-        assert_eq!(mailbox.claim_wake().len(), 1);
+        assert!(mailbox.claim_wake());
     }
 
     #[test]
@@ -1526,6 +1611,32 @@ mod tests {
     }
 
     #[test]
+    fn take_compact_or_close_refuses_later_requests() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+
+        assert_eq!(
+            mailbox
+                .take_compact_or_close()
+                .unwrap()
+                .instructions
+                .as_deref(),
+            Some(COMPACT_INSTRUCTIONS)
+        );
+        assert!(
+            SessionMailbox::request_compact(id, None).is_ok(),
+            "a taken request leaves the mailbox open"
+        );
+        mailbox.take_compact_or_close().unwrap();
+        assert!(mailbox.take_compact_or_close().is_none());
+        assert!(matches!(
+            SessionMailbox::request_compact(id, None),
+            Err(MailboxError::Session(closed)) if closed == id
+        ));
+    }
+
+    #[test]
     fn request_compact_task_reaches_the_subagent_mailbox() {
         let parent = MakiId::generate();
         let parent_mailbox = SessionMailbox::register(parent);
@@ -1543,5 +1654,42 @@ mod tests {
                 Err(MailboxError::Task(t)) if t == "untracked")
         );
         parent_mailbox.close();
+    }
+
+    #[tokio::test]
+    async fn queuing_a_compaction_wakes_next_compact() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let mut next = Box::pin(mailbox.next_compact());
+        assert!(next.as_mut().now_or_never().is_none());
+
+        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+
+        assert_eq!(
+            next.await.instructions.as_deref(),
+            Some(COMPACT_INSTRUCTIONS)
+        );
+        assert!(mailbox.take_compact().is_none());
+    }
+
+    #[test]
+    fn requeue_keeps_a_newer_request() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, None).unwrap();
+        let taken = mailbox.take_compact().unwrap();
+        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+
+        mailbox.requeue_compact(taken);
+
+        assert_eq!(
+            mailbox.take_compact().unwrap().instructions.as_deref(),
+            Some(COMPACT_INSTRUCTIONS)
+        );
+        mailbox.requeue_compact(CompactRequest {
+            instructions: None,
+            deferred: false,
+        });
+        assert!(mailbox.take_compact().unwrap().instructions.is_none());
     }
 }

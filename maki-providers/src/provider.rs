@@ -87,6 +87,14 @@ pub trait Provider: Send + Sync {
     }
 
     fn adjust_model(&self, _model: &mut Model) {}
+
+    /// How long a prompt this provider served stays cached for the next
+    /// request on the same prefix. A compaction forks the session's last
+    /// request only within it, so `None`, a cache maki knows nothing about,
+    /// never forks.
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
@@ -129,6 +137,7 @@ fn provider_available_offline(slug: &str) -> bool {
 pub fn from_model(model: &mut Model, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     let provider = provider_for_slug(&model.provider, timeouts)?;
     provider.adjust_model(model);
+    model.apply_configured_context();
     debug!(provider = %model.provider, model = %model.id, "provider created");
     Ok(provider)
 }
@@ -138,6 +147,7 @@ pub fn from_model(model: &mut Model, timeouts: Timeouts) -> Result<Box<dyn Provi
 /// fresh (e.g. inherited thinking support for a routed Aperture model).
 pub fn adjust_model(model: &mut Model, timeouts: Timeouts) -> Result<(), AgentError> {
     provider_for_slug(&model.provider, timeouts)?.adjust_model(model);
+    model.apply_configured_context();
     Ok(())
 }
 
@@ -155,6 +165,12 @@ struct UnconfiguredProvider;
 
 const NOT_CONFIGURED: &str = "no provider configured: run /login or `maki auth login`";
 
+fn not_configured() -> AgentError {
+    AgentError::Config {
+        message: NOT_CONFIGURED.to_string(),
+    }
+}
+
 impl Provider for UnconfiguredProvider {
     fn stream_message<'a>(
         &'a self,
@@ -166,19 +182,11 @@ impl Provider for UnconfiguredProvider {
         _opts: RequestOptions,
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(async {
-            Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
-            })
-        })
+        Box::pin(async { Err(not_configured()) })
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-        Box::pin(async {
-            Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
-            })
-        })
+        Box::pin(async { Err(not_configured()) })
     }
 }
 
@@ -190,6 +198,7 @@ pub async fn from_model_async(
     let id = model.id.clone();
     let provider = blocking(move || provider_for_slug(&slug, timeouts)).await?;
     provider.adjust_model(model);
+    model.apply_configured_context();
     debug!(provider = %model.provider, model = %id, "provider created");
     Ok(provider)
 }
@@ -264,25 +273,29 @@ pub fn available_model_specs(policy: &ModelPolicy) -> Vec<String> {
 /// The registry providers whose credentials resolve right now. Each build
 /// reads credential files and `providers.toml`, so this belongs on the
 /// blocking pool, all of it in one job.
+///
+/// A provider nobody signed into is the common case, so its missing
+/// credentials are debug news; anything else fails at warn, with the reason.
 pub(crate) fn build_registry() -> Vec<(&'static ProviderSpec, Box<dyn Provider>)> {
     let timeouts = Timeouts::default();
     ProviderRegistry::all()
         .into_iter()
         .filter_map(|spec| {
             provider_for_slug(spec.slug, timeouts)
-                .inspect_err(|_| warn!(provider = spec.slug, "failed to create provider, skipping"))
+                .inspect_err(|e| match e {
+                    AgentError::NotConfigured { .. } => {
+                        debug!(provider = spec.slug, error = %e, "no credentials, skipping")
+                    }
+                    _ => warn!(provider = spec.slug, error = %e, "failed to create provider, skipping"),
+                })
                 .ok()
                 .map(|provider| (spec, provider))
         })
         .collect()
 }
 
-pub async fn fetch_all_models(
-    policy: &ModelPolicy,
-    on_ready: impl FnMut(ModelBatch),
-    on_done: Option<Box<dyn FnOnce() + Send>>,
-) {
-    fetch_built(blocking(build_registry).await, policy, on_ready, on_done).await;
+pub async fn fetch_all_models(policy: &ModelPolicy, on_ready: impl FnMut(ModelBatch)) {
+    fetch_built(blocking(build_registry).await, policy, on_ready).await;
 }
 
 /// [`fetch_all_models`] over registry providers [`build_registry`] built.
@@ -290,7 +303,6 @@ pub(crate) async fn fetch_built(
     built: Vec<(&'static ProviderSpec, Box<dyn Provider>)>,
     policy: &ModelPolicy,
     mut on_ready: impl FnMut(ModelBatch),
-    on_done: Option<Box<dyn FnOnce() + Send>>,
 ) {
     let (tx, mut rx) = unbounded_channel();
     let timeouts = Timeouts::default();
@@ -340,9 +352,6 @@ pub(crate) async fn fetch_built(
     while let Some(mut batch) = rx.recv().await {
         batch.models.retain(|spec| policy.allows(spec));
         on_ready(batch);
-    }
-    if let Some(done) = on_done {
-        done();
     }
 }
 
@@ -396,12 +405,22 @@ fn listing_batch(spec: &ProviderSpec, listed: &Result<Vec<ModelInfo>, AgentError
 /// again. It waits at most [`DISCOVERY_WAIT`] and only fills the registry, it is
 /// [`refresh_model`] that reads it back into a model.
 pub async fn discover_provider(model: &Model, provider: &dyn Provider) -> Result<(), AgentError> {
-    let Some(spec) = ProviderRegistry::get(&model.provider)
-        .filter(|spec| !discovery_complete(spec.slug))
-        .filter(|spec| spec.accepts_arbitrary_models || provider.needs_model_discovery())
-    else {
-        return Ok(());
+    let Some(spec) = ProviderRegistry::get(&model.provider) else {
+        if discovery_complete(&model.provider) {
+            return Ok(());
+        }
+        return timeout(
+            DISCOVERY_WAIT,
+            custom::discover_entry(&model.provider, provider),
+        )
+        .await
+        .map_err(io::Error::from)?;
     };
+    if discovery_complete(spec.slug)
+        || !(spec.accepts_arbitrary_models || provider.needs_model_discovery())
+    {
+        return Ok(());
+    }
     remember_models(spec.slug, provider, DISCOVERY_WAIT).await
 }
 
@@ -414,6 +433,7 @@ pub fn refresh_model(model: &mut Model, provider: &dyn Provider) {
         return;
     };
     provider.adjust_model(&mut resolved);
+    resolved.apply_configured_context();
     if resolved != *model {
         debug!(
             spec = %spec,
@@ -473,6 +493,7 @@ mod tests {
     const CATALOG_KEY_ENV: &str = "MAKI_TEST_CATALOG_KEY";
     const CUSTOM_KEY_ENV: &str = "MAKI_TEST_CUSTOM_KEY";
     const CUSTOM_BASE_URL: &str = "https://custom.example/v1";
+    const CUSTOM_SLUG: &str = "acme-gateway";
     const API_KEY: &str = "sk-test";
     const GATEWAY_HEADER: &str = "X-Gateway";
     const UNSET_GATEWAY_VAR: &str = "${MAKI_TEST_UNSET_GATEWAY}";
@@ -601,6 +622,39 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(ADJUSTED_MAX_OUTPUT));
     }
 
+    #[test_case(true ; "discovering_entry")]
+    #[test_case(false ; "declared_only_entry")]
+    #[tokio::test]
+    async fn headless_session_lists_a_custom_entry_that_asks(discover_models: bool) {
+        let _home = isolated_home();
+        declare(
+            CUSTOM_SLUG,
+            ProviderDef {
+                protocol: Some(Protocol::Openai),
+                base_url: Some(CUSTOM_BASE_URL.into()),
+                discover_models,
+                ..ProviderDef::default()
+            },
+        );
+        let mut model = Model::from_spec(&format!("{CUSTOM_SLUG}/{LISTED_MODEL}")).unwrap();
+        let fallback_window = model.context_window;
+        let provider = Listing::new(if discover_models {
+            lists_thinking
+        } else {
+            must_not_list
+        });
+
+        discover_provider(&model, &provider).await.unwrap();
+        refresh_model(&mut model, &provider);
+
+        let expected = if discover_models {
+            LISTED_WINDOW
+        } else {
+            fallback_window
+        };
+        assert_eq!(model.context_window, expected);
+    }
+
     #[test_case(LANDED_SLUG ; "provider_that_takes_any_model")]
     #[test_case(CURATED_SLUG ; "provider_with_a_curated_table")]
     fn refresh_model_reads_landed_discovery(slug: &str) {
@@ -685,6 +739,8 @@ mod tests {
                 status,
                 message: LISTING_FAILED.into(),
                 retry_after: None,
+                retry_refused: false,
+                uncapped: false,
             }),
         };
         let models = listing_batch(spec, &listed).models;

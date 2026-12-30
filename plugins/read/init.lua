@@ -12,7 +12,7 @@ local CUT_NOTE_MAX_LINES = 5
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
 - Supports absolute, relative, and ~/ paths.
-- **limit** is required. **offset** defaults to 1.
+- **offset** and **limit** are required. Use offset=1 to start at the top of the file.
 - Use limit=0 to read until the end of file (capped at 2000 lines).
 - A negative offset counts from the end: offset=-20 with limit=0 reads the last 20 lines.
 - Use the **index** tool or **grep** tool first to find the offset and limit.
@@ -28,7 +28,7 @@ local opts = maki.api.register_options({
   max_single_line_bytes = {
     default = 8192,
     min = 80,
-    desc = "Truncate a line read alone (`limit=1`) at this many bytes, so the model can get a line `max_line_bytes` cut.",
+    desc = "Truncate a line read alone (`limit=1`) at this many bytes, so the model can read a long line in full.",
   },
   max_output_lines = output_limits.specs.max_output_lines,
 })
@@ -241,17 +241,22 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      offset = {
+      {
+        name = "offset",
         type = "integer",
-        description = "Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end.",
+        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end.",
+        required = true,
+        hint = "Pass offset. Use offset=1 for the top of the file.",
       },
-      limit = {
+      {
+        name = "limit",
         type = "integer",
         description = "Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines).",
         required = true,

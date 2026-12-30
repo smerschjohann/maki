@@ -1,4 +1,5 @@
-#[cfg(unix)]
+#![allow(clippy::disallowed_methods)]
+
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -46,6 +47,11 @@ const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end 
 const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
 const GREP_COUNT_FILE: &str = "a.rs: 2";
 const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
+const GREP_COUNT_CUT_TOTAL: &str = "3 matching lines in 3 files";
+const GREP_COUNT_NOTE_TWO_LEFT: &str = "[limit of 1 reached, 2 more files not shown]";
+const GREP_COUNT_IN_CWD: &str = "1 matching line in 1 file\nCargo.toml: 1";
+const GREP_DEFAULT_LIMIT: usize = 100;
+const GREP_COUNT_NOTE_DEFAULT_LIMIT: &str = "[limit of 100 reached, 1 more file not shown]";
 const GREP_FILES: &[&str] = &["a.rs", "b.toml", "c.md"];
 const MODEL_BYTES: usize = 1024;
 const MODEL_LINES: usize = 8;
@@ -78,6 +84,10 @@ const LATIN1_E_ACUTE: u8 = 0xe9;
 const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
 const BINARY_ERROR: &str = "error: binary content (application/pdf) cannot be displayed as text";
+const HTML_WITH_NUL: &[u8] = b"<script>x=\"__root__\0\"</script><p>body</p>";
+const TEXT_WITH_NUL: &[u8] = b"bo\0dy";
+const PLAIN_BINARY_ERROR: &str =
+    "error: binary content (text/plain; charset=utf-8) cannot be displayed as text";
 const CALL_ID: &str = "output-test";
 const PROMPT_PLUGIN: &str = "guard";
 const ALLOW_EVERY_PROMPT: &str =
@@ -322,6 +332,52 @@ fn grep_count_returns_counts_without_the_matching_lines() {
     assert_eq!(total, GREP_COUNT_TOTAL);
     assert!(files.ends_with(GREP_COUNT_FILE), "{model_output}");
     assert!(!model_output.contains("needle"), "{model_output}");
+}
+
+#[test]
+fn grep_count_shortens_paths_under_the_cwd() {
+    let (_registry, _host, ctx) = setup();
+    let path = env::current_dir().unwrap().join("Cargo.toml");
+    let input = json!({ "pattern": r"^\[package\]", "path": path, "count": true });
+    assert_eq!(run(&ctx, "grep", input).unwrap(), GREP_COUNT_IN_CWD);
+}
+
+#[test]
+fn grep_count_limit_cuts_the_files_but_not_the_total() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    for name in GREP_FILES {
+        fs::write(dir.path().join(name), "needle\n").unwrap();
+    }
+    let input = json!({ "pattern": "needle", "path": dir.path(), "count": true, "limit": 1 });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    let lines: Vec<_> = model_output.lines().collect();
+    let [total, _file, "", note] = lines[..] else {
+        panic!("{model_output}");
+    };
+    assert_eq!(total, GREP_COUNT_CUT_TOTAL);
+    assert_eq!(note, GREP_COUNT_NOTE_TWO_LEFT);
+}
+
+#[test]
+fn grep_count_default_limit_spares_scripts() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let files = GREP_DEFAULT_LIMIT + 1;
+    for i in 0..files {
+        fs::write(dir.path().join(format!("{i}.txt")), "needle\n").unwrap();
+    }
+    let input = json!({ "pattern": "needle", "path": dir.path(), "count": true });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    assert!(
+        model_output.ends_with(GREP_COUNT_NOTE_DEFAULT_LIMIT),
+        "{model_output}"
+    );
+    let code = format!(
+        "text = await grep(pattern='needle', path={:?}, count=True)\nprint(len(text.splitlines()) - 1)",
+        dir.path().to_str().unwrap()
+    );
+    assert_eq!(python(&ctx, &code).unwrap().trim(), files.to_string());
 }
 
 #[test]
@@ -595,6 +651,8 @@ fn python_webfetch_parses_complete_response_text() {
 #[test_case::test_case("markdown", LEGACY_HTML_TYPE, LATIN1_HTML, Ok(LOSSY_MARKDOWN) ; "legacy_html_to_markdown")]
 #[test_case::test_case("text", LEGACY_HTML_TYPE, LATIN1_HTML, Ok(LOSSY_TEXT) ; "legacy_html_to_text")]
 #[test_case::test_case("text", BINARY_TYPE, BINARY_PAYLOAD, Err(BINARY_ERROR) ; "binary_rejected")]
+#[test_case::test_case("markdown", HTML_TYPE, HTML_WITH_NUL, Ok(PAGE_BODY) ; "declared_html_with_nul_kept")]
+#[test_case::test_case("html", PLAIN_TYPE, TEXT_WITH_NUL, Err(PLAIN_BINARY_ERROR) ; "plain_text_with_nul_rejected")]
 fn webfetch_decodes_legacy_bytes_for_display(
     format: &str,
     content_type: &str,
