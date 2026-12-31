@@ -31,73 +31,43 @@ When something changes mid-session (the date, the model, plan mode, the director
 
 A fresh prompt is built only on compaction, or for a change an update cannot carry: different tools (`/reload`, `/workflow`, a model with other capabilities) or a resume with different [`--system-prompt` or `--append-system-prompt`](/docs/cli/#shared-flags-detail) text. Such a change starts the cache over, and Maki tells you when it happens.
 
-Claude binds each thinking block to the prompt it was written under. Accounts that enforce this reject a request whose prompt moved under earlier thinking. When that happens Maki drops all earlier thinking once, tells you, and the session goes on. Later thinking is bound to the new prompt.
-
 A resumed session keeps its prompt across Maki upgrades, as long as the upgrade left the tools alone. Run `/compact` to pick up the new default.
 
-A request carries at most 100 images. Past that, Maki replaces the oldest 25 with a note at once, so the cache breaks once per 25 images rather than on every one.
+A request carries at most 100 images. Past that, Maki replaces the oldest 25 with a note, so the model no longer sees them.
 
 ## Plugin prompt overrides
 
-Plugins can replace a named prompt section or a complete template with
-[`maki.api.set_prompt`](/docs/lua-api/#maki-api-set_prompt). Maki keeps its
-coding defaults when no plugin replaces them.
+A plugin can replace one section of a prompt, or the whole prompt, with
+[`maki.api.set_prompt`](/docs/lua-api/#maki-api-set_prompt):
 
 ```lua
+-- Replace the default conventions, keep every other section.
 maki.api.set_prompt({
     prompt = "system",
     slot = "conventions",
     content = "State uncertainty and cite the evidence you used.",
 })
 
+-- Replace the whole prompt.
 maki.api.set_prompt({
     prompt = "system",
     content = "You help analyse information.\n{{tool_usage}}\n{{instructions}}",
 })
 ```
 
-The first call replaces the default conventions and keeps other sections. The
-second supplies the whole template. Sections, tool hints, and project
-instructions appear only at explicit markers. No environment or coding
-instructions are appended to a complete replacement.
+A whole prompt gets only what its markers ask for. Without `{{instructions}}`,
+your `AGENTS.md` never reaches the model.
 
-| Prompt ID | Consumer |
+| Prompt ID | Used by |
 | --- | --- |
 | `system` | Main agent in the TUI, print, SDK, and ACP |
 | `research`, `general` | Built-in task agents |
-| `plan` | Plan entry update |
+| `plan` | Plan mode, from the next time you enter it |
 
-Sections are `identity`, `tone`, `objectivity`, `tool_usage`, `efficient_tools`,
-`conventions`, `completion`, and `after_instructions`. A section must occur in
-the selected template. A known section absent from an explicit target is
-ignored with a warning. Research and general prompts also have identity and
-tone sections. Omitting `prompt` in `set_prompt` targets only `system`.
-Additive hints without `prompt` target all conversational prompts that contain
-the section.
-
-Use `content = ""` to remove default section text or supply an empty template.
-Use [`register_prompt_hint`](/docs/lua-api/#maki-api-register_prompt_hint) to add
-text to a section without replacing its default. Additive hints remain in an
-included section after its default is replaced.
-
-The alphabetically last plugin wins a replacement. Within that plugin, the
-last registration wins. Unloading it restores the previous owner's value or
-the built-in default. Complete templates and section overrides compose after
-all registrations are resolved.
-
-Whole templates and default section replacements take static strings.
-Identity and tone also accept functions. Changed values arrive through context
-updates. Unloading the last override tells the model that it no longer applies.
-Changes to the date, working directory, or project instructions also use
-context updates, including with a complete main template. Changing the static
-system or plan replacement policy starts an announced new request frame.
-A changed plan prompt applies when the agent next enters plan mode.
-Side questions use the stored frame when one exists.
-`--system-prompt` wins over a plugin's main template.
-
-Prompt text does not change tool permissions, plan-mode restrictions, or
-instruction-file discovery. Select tools through plugin configuration and
-keep permission rules in their existing configuration.
+- To add text to a section and keep its default, use
+  [`register_prompt_hint`](/docs/lua-api/#maki-api-register_prompt_hint).
+- When two plugins replace the same text, the alphabetically last one wins.
+- `--system-prompt` wins over a plugin's `system` prompt.
 
 ## Instruction files
 
@@ -126,28 +96,13 @@ After the match it always loads `AGENTS.local.md` from the same directory if pre
 ~/.config/maki/AGENTS.md   loaded (global)
 ```
 
-That `web/AGENTS.md` is not dead weight. The first time the agent `read`s a file under a subdirectory whose instruction file was never loaded, Maki pulls it in. Monorepo rules live next to the code they govern and cost nothing until someone works there.
+That `web/AGENTS.md` loads later. The first time the agent `read`s a file under a subdirectory whose instruction file was never loaded, Maki pulls it in. Monorepo rules live next to the code they govern and cost nothing until someone works there.
 
-Put coding conventions, repo quirks, and off-limits directories in these files. Keep them short; the next section explains why.
+Put coding conventions, repo quirks, and off-limits directories in these files. Keep them short, since every request pays for them.
 
 ### Your own file list
 
-The table above is the default. `instructions.files` in the global `~/.config/maki/init.lua` replaces it, and `instructions.overrides` narrows it per checkout. Both are personal settings, so a project `init.lua` cannot set them:
-
-```lua
-maki.setup({
-    -- Only load CLAUDE.md, wherever it exists:
-    instructions = {
-        files = { "CLAUDE.md" },
-        -- Except in this checkout, where no project file loads at all:
-        overrides = {
-            { remote = "github.com/example/*", files = {} },
-        },
-    },
-})
-```
-
-An empty `files` list skips every project instruction file, and `AGENTS.local.md` still loads. An `overrides` entry matches by `path` (a glob against the project root) or by `remote` (a glob against the project's git remotes, normalized to `host/path`); an entry with neither matches every project. The first matching entry wins, and one that sets no `files` still ends the search. See [configuration](/docs/configuration/#instructions).
+To load other files, set `instructions.files` in the global `~/.config/maki/init.lua`. To use another list in some checkouts only, add `instructions.overrides`. A project `init.lua` cannot set either. See [configuration](/docs/configuration/#instructions) for both.
 
 ## Four places to put knowledge
 
@@ -160,7 +115,7 @@ All four end up in context, but at different times and prices:
 | Memory | when the agent recalls a tag | tag names until then | gotchas the agent learns while working |
 | [Commands](/docs/commands/) | when you type `/name` | nothing until invoked | prompts you keep retyping |
 
-Rule of thumb: when `AGENTS.md` grows past a screen, the new material probably wants to be a skill. `AGENTS.md` is a tax on every request; a skill is a tax only on the sessions that need it.
+Rule of thumb: when `AGENTS.md` grows past a screen, the new material probably wants to be a skill. Then only the sessions that use it pay for it.
 
 ## Pointing at a file with `@`
 
@@ -174,18 +129,11 @@ Naming the file saves the agent a search, which costs a tool call and a few hund
                 ╰ ↑/↓ move Enter insert Esc close ╯
 ```
 
-| Key | Action |
-|-----|--------|
-| `↓`, `Ctrl+N` | Next row |
-| `↑`, `Ctrl+P` | Previous row |
-| `Enter` | Insert the highlighted path |
-| `Esc` | Close the popup |
-
-The popup takes these keys only while it is open. Otherwise `↑` and `↓` still walk the input history and `Ctrl+P` still opens `/sessions`. The characters your query matched are highlighted the way the file picker highlights them. Keep typing to narrow the list. A space ends the mention, so an email address does not open the popup. Moving the caret out of the mention closes it. With no match, `Enter` closes the popup without sending. While the agent is working, the first `Esc` only closes the popup, and after that `Esc` stops the turn as usual.
+Keep typing to narrow the list. `Ctrl+N` and `Ctrl+P` move too, and a space ends the mention. While the agent is working, the first `Esc` closes the popup and the next one stops the turn.
 
 The inserted path is plain text in your message. Nothing is attached or read until the agent calls `read`.
 
-The popup is on by default. To turn it off, set this in `init.lua`:
+To turn the popup off, set this in `init.lua`:
 
 ```lua
 maki.setup({
@@ -195,17 +143,38 @@ maki.setup({
 })
 ```
 
-On a large repository the first index walk takes a moment. The popup shows `scanning…` and fills in when the walk finishes. If the walk has not reported back after a few seconds, it shows `no matches`. Other options are under `plugins.completion` in [configuration](/docs/configuration/).
-
 Plugins can add their own entries to the popup, such as issues after `#` or people after `@`. See [completion sources](/docs/hooks/#completion-sources).
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/compact keep the repro steps` steers that one summary, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers every summary. The [compaction tier](/docs/providers/) model writes the summary when one is set. If the summary comes back empty twice, the session stays as it was.
+Before a long session reaches the model's context limit, Maki replaces the older turns with a summary and continues from there. This happens when the free room in the window drops to `agent.compaction_buffer`, 20% by default.
 
-Compaction replaces the older turns in the session's on-disk log with the summary. The dropped turns are not lost: before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It holds the dropped turns with their subagent transcripts and tool output, which the live session no longer keeps. Archives stay until you delete the session. The highest number is the newest.
+- `/compact` compacts now. `/compact keep the repro steps` steers that one summary.
+- `agent.compaction_instructions` steers every summary.
+- `/usage` shows where the tokens went.
+- `MAKI_DISABLE_AUTOCOMPACT=1` turns off automatic compaction. `/compact` still works.
 
-An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki you have to put it back in place of the live log, which drops the session's current state, so move that out of the way first:
+The [compaction tier](/docs/providers/) model writes the summary, or the session model when none is set. Plugins can write summaries their own way with the [`agent.compact`](/docs/hooks/#agent-compact) slot, or let the model compact on its own with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact).
+
+### Keep the last messages
+
+A summary loses detail. To keep the newest messages word for word after it, set how many tokens of them to keep:
+
+```lua
+maki.setup({
+    agent = { compaction_keep_recent = 20000 },
+})
+```
+
+The default is 0, which keeps none. The kept messages take room in the new window, so Maki limits them to a quarter of its usable part. When the context has already overflowed, it keeps none.
+
+A plugin can make summaries cheaper with [fork mode](/docs/hooks/#fork-mode), which reads the conversation from the prompt cache at the lower cached rate. With this setting on, that usually does not work, and the summary pays the full input rate.
+
+### Archives
+
+Compaction also replaces the older turns in the session's log on disk. Maki first saves the previous log to `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). The highest number is the newest. Archives stay until you delete the session.
+
+An archive is a complete session file. To open one in Maki, move the live log out of the way and put the archive in its place:
 
 ```sh
 cd ~/.local/state/maki/sessions
@@ -214,32 +183,41 @@ cp archive/<session-id>/<n>.jsonl <session-id>.jsonl
 maki -r <session-id>
 ```
 
-`MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
+### Window size
 
-A plugin can let the model compact on its own. [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) queues the same compaction as `/compact`, with optional guidance text, so a plugin can wrap it in a `compact` tool. When the model calls that tool, Maki compacts before the next request and the run continues from the summary.
+`/context` shows the window the session uses. A smaller window compacts sooner, which keeps each request cheaper.
+
+- `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
+- `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
+
+In config, the first of these that is set decides:
+
+| Order | Setting | Effect |
+|-------|---------|--------|
+| 1 | [`provider.models`](/docs/configuration/#provider-models) entry for the model | Sets the window |
+| 2 | Model row in [`providers.toml`](/docs/providers/#providers-toml) | Sets the window. Ignored for Ollama and llama.cpp |
+| 3 | `provider.models` entry for the provider | Can only lower it |
+| 4 | Provider in `providers.toml` | Can only lower it |
+| 5 | `context_window` in [`maki.setup`](/docs/configuration/#top-level) | Can only lower it |
+
+The key is `context_window` everywhere. A `/context` cap applies on top and can only lower the window further.
+
+Raise a window only when the model can serve it. If the number is too high, compaction starts too late and requests fail.
 
 ## Background tasks
 
-The [`task`](/docs/tools/#task) tool has a `background` input. To make every task wait for its subagent, turn it off:
+Subagents started with the [`task`](/docs/tools/#task) tool have a context window of their own. The parent sees only their result, so long searches and reviews do not fill its window.
 
-```lua
-maki.setup({
-    plugins = {
-        task = { allow_background = false },
-    },
-})
-```
+They can also run in the background while the parent keeps working. [Background Tasks](/docs/background-tasks/) covers how to start, watch, message and stop them.
 
-With `background = true` the tool answers right away and the parent keeps working. To wait, the parent ends its turn. When the subagent is done, its result arrives as a notice that wakes the parent. Structured output and the partial output of an interrupted run come back the same way.
+### Resume a subagent
 
-The receipt names the task id. The parent can pass it to `task_message` to tell a running task something new, like a fresh lead or "wrap up now". The task reads it after its current step as a message from its parent, not the user, and a task still waiting for a slot reads it with its first prompt. Only the chat that started a task can reach it, and a stopped or finished task refuses.
+When a subagent fails or is interrupted, ask the model to continue it. Maki saves the subagent's conversation after every round, and the error gives the model the id it needs to go on from there. This also works for tasks in a `batch` and for background subagents that were [lost](/docs/background-tasks/#lost-tasks).
 
-Tasks started in one `batch` move together. The batch id reaches all of them at once, and each task also has an id of its own. See [Background Tasks](/docs/background-tasks/#let-the-model-start-tasks).
+- A saved conversation can be resumed once, and only from the chat that started it.
+- It survives restarts and is deleted after `plugins.task.keep_days`, 7 by default.
+- A subagent that finished, or that was [stopped on purpose](/docs/background-tasks/#stop-a-task), cannot be resumed.
 
-To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still gets the result on its next turn, but the notice does not wake it.
+Before you quit or run `/reload` during a blocking task, press `Esc`. Otherwise the id does not reach the chat, and the model cannot find it later.
 
-`/tasks` lists the session's jobs that a plugin started with `shared = true`, running ones first and exited ones after them. Ctrl+S kills a running one the same way; Ctrl+R filters the jobs down to the running ones.
-
-Background and blocking tasks share `plugins.task.max_concurrent`. Plan mode still blocks its file writes. [Background Tasks](/docs/background-tasks/) covers permission prompts, what stops a task, and headless runs.
-
-Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.
+Related: [Token Economy](/docs/token-economy/) for why Maki keeps context small, [Configuration](/docs/configuration/) for every setting.

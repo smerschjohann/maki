@@ -1,7 +1,7 @@
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
-local th = require("maki.test_helpers")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
+local th = require("@maki/test_helpers")
 
 -- Splitting a line is a method, not a key, so the random walk names it apart
 -- from the keys it presses.
@@ -212,6 +212,21 @@ case("tool_view_head_keeps_first_n", function()
   eq(buf.lines[2], "line2")
   eq(buf.lines[3], "line3")
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
+end)
+
+case("tool_view_footer_stays_last_folded_or_not", function()
+  local buf = mock_buf()
+  local footer = { { "2 turns", "dim" } }
+  local view = ToolView.new(buf, { max_lines = 1, keep = "head", footer = { footer } })
+  for i = 1, 3 do
+    view:append("line" .. i)
+  end
+  view:finish()
+  eq(#buf.lines, 3) -- 1 ring line + notice + footer
+  eq(buf.lines[3][1][1], "2 turns")
+  view:toggle()
+  eq(#buf.lines, 4)
+  eq(buf.lines[4][1][1], "2 turns")
 end)
 
 case("tool_view_header_appears_first", function()
@@ -536,7 +551,7 @@ case("tool_view_restore_markdown_falls_back_when_rendering_fails", function()
   eq(text, RESTORE_OUTPUT, "a failing renderer must not swallow the output")
 end)
 
-local TextInput = require("maki.text_input")
+local TextInput = require("@maki/text_input")
 
 case("text_input_insert_and_value", function()
   local input = TextInput.new()
@@ -1324,7 +1339,7 @@ case("text_input_trace_cases", function()
   end
 end)
 
-local ListPicker = require("maki.list_picker")
+local ListPicker = require("@maki/list_picker")
 
 case("set_highlight_number_width_scales", function()
   local buf = mock_buf()
@@ -1822,7 +1837,7 @@ end
 -- single line a picker would guess. Whatever it draws is what the window pins,
 -- or the query scrolls out from under itself.
 case("render_header_pins_the_height_it_actually_drew", function()
-  local TextInput = require("maki.text_input")
+  local TextInput = require("@maki/text_input")
   local win = mock_win()
   local input = TextInput.new()
   local lines = {}
@@ -1862,7 +1877,7 @@ case("picker_keys_are_normalized_and_bad_ones_are_dropped", function()
   eq(set["<nope>"], nil, "a key maki cannot name is dropped, not stored to never match")
 end)
 
-local ListNav = require("maki.list_nav")
+local ListNav = require("@maki/list_nav")
 
 local UP = "<Up>"
 local DOWN = "<Down>"
@@ -2081,7 +2096,7 @@ for _, c in ipairs(PICKER_KEY_CASES) do
   end)
 end
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 local NULL_AS_NIL = { luanil = { object = true, array = true } }
 

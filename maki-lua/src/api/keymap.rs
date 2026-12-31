@@ -8,6 +8,7 @@ use maki_config::Permission;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{AppDataRefMut, Lua, RegistryKey, Result as LuaResult, Table, Value};
 use serde::Serialize;
+use strum::{EnumString, IntoStaticStr};
 
 use crate::api::action::ActionInfo;
 use crate::api::ui::buf::BufHandle;
@@ -61,7 +62,8 @@ pub(crate) const UNKNOWN_CURSOR_SHAPE_ERR: &str = "unsupported cursor shape";
 
 /// A cursor shape a plugin asks for with `maki.ui.set_cursor_shape`.
 /// `Default` is whatever the user configured their terminal to draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum CursorShape {
     Default,
     Block,
@@ -70,22 +72,9 @@ pub enum CursorShape {
 }
 
 impl CursorShape {
-    const ALL: [Self; 4] = [Self::Default, Self::Block, Self::Bar, Self::Underline];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Block => "block",
-            Self::Bar => "bar",
-            Self::Underline => "underline",
-        }
-    }
-
     pub(crate) fn parse(name: &str) -> LuaResult<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|shape| shape.name() == name)
-            .ok_or_else(|| mlua::Error::runtime(format!("{UNKNOWN_CURSOR_SHAPE_ERR}: {name}")))
+        name.parse()
+            .map_err(|_| mlua::Error::runtime(format!("{UNKNOWN_CURSOR_SHAPE_ERR}: {name}")))
     }
 }
 
@@ -364,6 +353,11 @@ impl KeymapReader {
             .find(|e| e.is_for(key, mode, buffer))
             .and_then(|entry| KeybindTicket::claim(entry, key));
         ticket.is_some_and(run)
+    }
+
+    /// Whether [`Self::dispatch`] would find a binding, without running it.
+    pub fn is_bound(&self, key: Key, mode: InputMode, buffer: Option<&Arc<SharedBuf>>) -> bool {
+        self.dispatch(key, mode, buffer, |_| true)
     }
 }
 
@@ -681,7 +675,8 @@ fn apply_cursor(lua: &Lua, style: CursorStyle) {
 /// same reason as [`switch_mode`].
 pub(crate) fn switch_cursor(lua: &Lua, style: CursorStyle, plugin: &Arc<str>) {
     if !plugin_loaded(lua, plugin) {
-        tracing::debug!(shape = style.shape.name(), plugin = %plugin, "cursor shape dropped: plugin unloaded");
+        let shape: &str = style.shape.into();
+        tracing::debug!(shape, plugin = %plugin, "cursor shape dropped: plugin unloaded");
         return;
     }
     if let Some(mut store) = lua.app_data_mut::<KeymapStore>() {
@@ -1049,6 +1044,9 @@ lua_table! {
     ///   `<S-Space>` is `<Space>`. With alt the prefix stays: `<M-S-1>`.
     /// - Shift+Tab is always `<S-Tab>`, with or without the kitty keyboard
     ///   protocol.
+    /// - Without that protocol, some terminals send the same byte for Backspace
+    ///   and Ctrl+H, and maki reads it as `<BS>`. While a `<C-h>` binding is
+    ///   active on such a terminal, Backspace runs the binding too.
     ///
     /// Key strings in a plugin and every module it `require`s are checked at
     /// load. Each invalid one is logged with its file and line, and the status

@@ -4,9 +4,8 @@
 use std::borrow::Cow;
 
 use maki_agent::{
-    AgentInput, AgentMode, CompactReason, Delivery, ImageSource, InputSource, SessionMailbox,
+    AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
 };
-use maki_lua::agent_autocmd::HostEvent;
 
 use super::{Action, App, Status};
 
@@ -276,8 +275,7 @@ impl App {
         };
         shared.push(QueueItem::Compact(Compaction {
             run_id: self.run_id,
-            instructions,
-            reason: CompactReason::Manual,
+            trigger: CompactTrigger::Manual(instructions),
             workflow: self.state.workflow,
         }));
     }
@@ -300,28 +298,18 @@ impl App {
     }
 
     pub(crate) fn start_woken_run(&mut self) -> Vec<Action> {
-        if !self.takes_wake() {
+        if !self.takes_wake() || !self.live_mailbox().is_some_and(SessionMailbox::claim_wake) {
             return Vec::new();
         }
-        let preamble = self
-            .live_mailbox()
-            .map(SessionMailbox::claim_wake)
-            .unwrap_or_default();
-        if preamble.is_empty() {
-            return Vec::new();
-        }
-        self.start_mailbox_run(preamble)
+        self.start_mailbox_run()
     }
 
-    pub(super) fn start_mailbox_run(
-        &mut self,
-        preamble: Vec<maki_providers::Message>,
-    ) -> Vec<Action> {
-        let mut input = self.build_agent_input(&QueuedMessage {
+    /// The input is empty, as the run reads the notices out of the mailbox.
+    pub(super) fn start_mailbox_run(&mut self) -> Vec<Action> {
+        let input = self.build_agent_input(&QueuedMessage {
             text: String::new(),
             images: Vec::new(),
         });
-        input.preamble = preamble;
         self.start_run(input, String::new())
     }
 
@@ -335,7 +323,6 @@ impl App {
         // New work supersedes text held for recovery after an agent error.
         self.recoverable_queue.clear();
         self.status = Status::Streaming;
-        self.fire_session_event(HostEvent::TurnStart { text: &display });
         if !display.is_empty() || !input.images.is_empty() {
             self.main_chat()
                 .show_user_message(display, input.images.clone());

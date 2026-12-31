@@ -7,6 +7,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use maki_config::providers::{self, Protocol, ProviderDef, ProvidersConfig, slugify};
 use maki_providers::catalog_providers_if_available;
+use maki_providers::spec::ProviderRegistry;
 use maki_storage::StateDir;
 use maki_storage::auth::{
     ProviderCredentials, load_provider_credentials, load_tokens, save_provider_credentials,
@@ -15,6 +16,7 @@ use maki_storage::model::persist_model;
 
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
+use crate::components::scrollbar::ScrollOwner;
 use crate::components::{Overlay, chevron_span, field_line, painted_caret};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -277,7 +279,7 @@ impl LoginPicker {
         });
 
         self.provider_items = items.clone();
-        let mut picker = ListPicker::new();
+        let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
         picker.open(items, TITLE);
         self.storage = Some(storage);
         self.step = Step::PickProvider(picker);
@@ -322,9 +324,7 @@ impl LoginPicker {
                         StepAction::GoCustomName
                     } else if item.from_config {
                         let slug = item.slug.clone();
-                        let config = providers::ProvidersConfig::load();
-                        let display_name =
-                            providers::resolve_display_name(&item.slug, config.get(&item.slug));
+                        let display_name = ProviderRegistry::display_name_or_slug(&item.slug);
                         return self.transition(StepAction::GoEditEndpoint {
                             slug,
                             name: display_name,
@@ -342,7 +342,7 @@ impl LoginPicker {
                         } else {
                             let display_name =
                                 if providers::builtin_provider(&slug).is_some() || def.is_some() {
-                                    providers::resolve_display_name(&slug, def)
+                                    ProviderRegistry::display_name_or_slug(&slug)
                                 } else {
                                     item.display_name.clone()
                                 };
@@ -370,11 +370,11 @@ impl LoginPicker {
             },
             Step::PickPlan { picker, slug } => match picker.handle_key(key) {
                 PickerAction::Select(item) => {
-                    let config = providers::ProvidersConfig::load();
+                    let display_name = ProviderRegistry::display_name_or_slug(slug);
                     StepAction::GoEnterKey {
                         slug: slug.clone(),
                         plan: Some(item.key.clone()),
-                        display_name: providers::resolve_display_name(slug, config.get(slug)),
+                        display_name,
                         custom: None,
                         builtin_url: None,
                         api_key_optional: false,
@@ -711,8 +711,8 @@ impl LoginPicker {
                         base_url: plan.base_url.to_string(),
                     })
                     .collect();
-                let display = providers::resolve_display_name(&slug, None);
-                let mut plan_picker = ListPicker::new();
+                let display = ProviderRegistry::display_name_or_slug(&slug);
+                let mut plan_picker = ListPicker::new(ScrollOwner::LoginPicker);
                 plan_picker.open(plan_items, format!(" {display} plan "));
                 self.step = Step::PickPlan {
                     picker: plan_picker,
@@ -731,7 +731,7 @@ impl LoginPicker {
                     .iter()
                     .map(|(name, display)| ProtocolItem(name, display))
                     .collect();
-                let mut picker = ListPicker::new();
+                let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
                 picker.open(items, " Protocol ");
                 self.step = Step::CustomProtocol { picker, slug };
                 LoginPickerAction::Consumed
@@ -762,7 +762,7 @@ impl LoginPicker {
                 }
             }
             StepAction::Back => {
-                let mut picker = ListPicker::new();
+                let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
                 picker.open(self.provider_items.clone(), TITLE);
                 self.step = Step::PickProvider(picker);
                 LoginPickerAction::Consumed
@@ -771,6 +771,33 @@ impl LoginPicker {
                 self.step = Step::Closed;
                 LoginPickerAction::Close
             }
+        }
+    }
+
+    pub fn contains(&self, pos: Position) -> bool {
+        match &self.step {
+            Step::PickProvider(picker) => picker.contains(pos),
+            Step::PickPlan { picker, .. } => picker.contains(pos),
+            Step::CustomProtocol { picker, .. } => picker.contains(pos),
+            _ => false,
+        }
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        match &mut self.step {
+            Step::PickProvider(picker) => picker.scroll(delta),
+            Step::PickPlan { picker, .. } => picker.scroll(delta),
+            Step::CustomProtocol { picker, .. } => picker.scroll(delta),
+            _ => {}
+        }
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        match &mut self.step {
+            Step::PickProvider(picker) => picker.scroll_to(offset),
+            Step::PickPlan { picker, .. } => picker.scroll_to(offset),
+            Step::CustomProtocol { picker, .. } => picker.scroll_to(offset),
+            _ => {}
         }
     }
 
@@ -938,7 +965,7 @@ mod tests {
     const WRONG_STEP: &str = "the step is not the one built";
 
     fn opened<T: PickerItem>(items: Vec<T>) -> ListPicker<T> {
-        let mut picker = ListPicker::new();
+        let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
         picker.open(items, TITLE);
         picker
     }

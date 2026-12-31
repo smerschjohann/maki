@@ -2,8 +2,8 @@ local SKILL_FILE = "SKILL.md"
 local NOT_FOUND = "skill not found: "
 local REFERENCE_FILE = "lua-api.md"
 local REFERENCE_UNAVAILABLE = "(unavailable; full reference inlined below)"
-local shorten_path = require("maki.shorten_path")
-local ToolView = require("maki.tool_view")
+local shorten_path = require("@maki/shorten_path")
+local ToolView = require("@maki/tool_view")
 local helpers = require("skill_helpers")
 local parse_frontmatter = helpers.parse_frontmatter
 local skill_fields = helpers.skill_fields
@@ -171,7 +171,7 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      name = { type = "string", description = "Name of the skill to load", required = true },
+      { name = "name", type = "string", description = "Name of the skill to load", required = true },
     },
   },
 

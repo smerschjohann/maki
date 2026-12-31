@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-use mlua::{FromLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
+use mlua::{FromLua, IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use serde_json::{Number, Value as JsonValue};
 
 use crate::api::image::LuaImage;
@@ -50,7 +50,7 @@ impl<T: FromLua> FromLua for NilAsNone<T> {
 /// `get::<Option<T>>` and `get::<bool>` miss that, and a test keeps them out.
 pub(crate) trait TableExt {
     /// Errors only when the value is there and has the wrong type.
-    fn opt<T: FromLua>(&self, key: &str) -> LuaResult<Option<T>>;
+    fn opt<T: FromLua>(&self, key: impl IntoLua) -> LuaResult<Option<T>>;
 
     /// mlua reads `bool` by Lua truthiness and never fails, so `get::<bool>`
     /// answers `Ok(false)` for a missing key and quietly kills whatever
@@ -73,14 +73,14 @@ pub(crate) trait TableExt {
 }
 
 impl TableExt for Table {
-    fn opt<T: FromLua>(&self, key: &str) -> LuaResult<Option<T>> {
+    fn opt<T: FromLua>(&self, key: impl IntoLua) -> LuaResult<Option<T>> {
         Ok(self.get::<NilAsNone<T>>(key)?.0)
     }
 }
 
 /// A missing `opts` table reads like an empty one.
 impl TableExt for Option<&Table> {
-    fn opt<T: FromLua>(&self, key: &str) -> LuaResult<Option<T>> {
+    fn opt<T: FromLua>(&self, key: impl IntoLua) -> LuaResult<Option<T>> {
         match self {
             Some(table) => table.opt(key),
             None => Ok(None),
@@ -96,6 +96,14 @@ pub(crate) fn bytes_arg(val: &Value, what: &str) -> LuaResult<Vec<u8>> {
             "{what}: expected string or buffer, got {}",
             val.type_name()
         ))),
+    }
+}
+
+pub(crate) fn parse_string_or_seq(value: Value, err: &str) -> LuaResult<Vec<String>> {
+    match value {
+        Value::String(s) => Ok(vec![s.to_str()?.to_owned()]),
+        Value::Table(t) => t.sequence_values::<String>().collect(),
+        _ => Err(mlua::Error::runtime(err)),
     }
 }
 

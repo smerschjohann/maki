@@ -13,6 +13,16 @@ use maki_lua::{OptionType, PluginHost};
 
 use crate::lua_util::in_registration_window;
 
+const HEADER: &str = r#"+++
+title = "Tools"
+weight = 4
+[extra]
+group = "Reference"
++++
+
+# Tools
+
+"#;
 const DATE_PLACEHOLDER: &str = "YYYY-MM-DD";
 const PERMISSION_LABEL: &str = "**Permission:**";
 const INERT_REACH: &str = "none";
@@ -89,6 +99,17 @@ fn first_paragraph(desc: &str) -> &str {
     desc.split("\n\n").next().unwrap_or(desc)
 }
 
+/// Table-cell text: pipes and angle brackets go to their safe forms while
+/// newlines become <br>, so Zola shows literal `<...>` in a description
+/// instead of swallowing it as an HTML tag. The `<br>` is inserted after
+/// escaping so it survives as a real tag.
+fn cell_text(desc: &str) -> String {
+    desc.replace('|', "\\|")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
+}
+
 fn extract_params(schema: &Value) -> Vec<Param> {
     let properties = match schema.get("properties").and_then(|p| p.as_object()) {
         Some(p) => p,
@@ -129,7 +150,7 @@ fn write_param_table(out: &mut String, params: &[Param]) {
     };
     writeln!(out, "{header}").unwrap();
     for p in params {
-        let desc = p.description.replace('|', "\\|").replace('\n', "<br>");
+        let desc = cell_text(&p.description);
         let required = if p.required { "yes" } else { "no" };
         if has_defaults {
             writeln!(
@@ -209,36 +230,17 @@ fn redact_env_and_dates(input: &str) -> String {
         .ok()
         .and_then(|c| c.to_str().map(str::to_owned))
         .unwrap_or_default();
-    let mut out = redact_path(input, &cwd, "<cwd>");
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        out = redact_path(&out, &home, "~");
-    }
+    let out = redact_path(input, &cwd, "<cwd>");
+    let out = redact_path(&out, &std::env::var("HOME").unwrap_or_default(), "~");
     DATE_RE.replace_all(&out, DATE_PLACEHOLDER).into_owned()
 }
 
 fn redact_def(def: &Value) -> Value {
-    let Some(d) = def.get("description").and_then(|v| v.as_str()) else {
-        return def.clone();
-    };
-    let redacted = redact_env_and_dates(d);
-    if redacted == d {
-        def.clone()
-    } else {
-        let mut out = def.clone();
-        out["description"] = Value::String(redacted);
-        out
+    let mut out = def.clone();
+    if let Some(Value::String(description)) = out.get_mut("description") {
+        *description = redact_env_and_dates(description);
     }
-}
-
-fn write_front_matter(out: &mut String) {
-    writeln!(out, "+++").unwrap();
-    writeln!(out, "title = \"Tools\"").unwrap();
-    writeln!(out, "weight = 4").unwrap();
-    writeln!(out, "[extra]").unwrap();
-    writeln!(out, "group = \"Reference\"").unwrap();
-    writeln!(out, "+++").unwrap();
+    out
 }
 
 /// Loads every builtin with all sub-tools and option-gated tools on, so the
@@ -323,11 +325,7 @@ pub fn generate() -> String {
         .collect();
 
     let total = tools.len();
-    let mut out = String::new();
-    write_front_matter(&mut out);
-    writeln!(out).unwrap();
-    writeln!(out, "# Tools").unwrap();
-    writeln!(out).unwrap();
+    let mut out = String::from(HEADER);
     let opt_in_n = tools.keys().filter(|n| opt_in.contains(**n)).count();
     let default_n = total - opt_in_n;
     writeln!(
@@ -431,6 +429,12 @@ mod tests {
         let (default, cleaned) = extract_default(input);
         assert_eq!(default, expected_default);
         assert!(cleaned.starts_with(remaining_prefix), "cleaned: {cleaned}");
+    }
+
+    #[test]
+    fn cell_text_escapes_angles_keeps_br_and_pipes() {
+        let got = cell_text("the <id> of '(task <id>)'\nnext | row");
+        assert_eq!(got, r"the &lt;id&gt; of '(task &lt;id&gt;)'<br>next \| row");
     }
 
     #[test]

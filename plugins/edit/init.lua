@@ -1,12 +1,13 @@
-local shorten_path = require("maki.shorten_path")
-local ToolView = require("maki.tool_view")
-local fuzzy_replace = require("maki.fuzzy_replace")
+local shorten_path = require("@maki/shorten_path")
+local ToolView = require("@maki/tool_view")
+local fuzzy_replace = require("@maki/fuzzy_replace")
 local replace_lines = require("edit_helpers").replace_lines
 local insert_after = require("edit_helpers").insert_after
 local preserve_line_endings = require("edit_helpers").preserve_line_endings
 local snippet = require("edit_helpers").snippet
 local shift_note = require("edit_helpers").shift_note
 local last_line_note = require("edit_helpers").last_line_note
+local diff_stat = require("edit_helpers").diff_stat
 
 local FALLBACK_VIEW_LINES = 5
 local APPROX_NOTE = "matched approximately. Re-read the file before editing it again"
@@ -231,10 +232,12 @@ local function apply_edit(path, transform)
   }
 end
 
-local function diff_result(edit_result, summary)
+-- {blocks} default to the whole file, which is exact for one contiguous change.
+local function diff_result(edit_result, summary, blocks)
   local shift = shift_note(edit_result.before, edit_result.after)
   return {
     llm_output = shift and summary .. "; " .. shift or summary,
+    annotation = diff_stat(blocks or { { old = edit_result.before, new = edit_result.after } }),
     diff_path = edit_result.path,
     diff_before = edit_result.before,
     diff_after = edit_result.after,
@@ -269,30 +272,30 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      old_string = {
+      {
+        name = "old_string",
         type = "string",
         description = "Exact string to find (must match uniquely unless replace_all is true)",
         required = true,
         alias = "old",
         hint = SEVERAL_EDITS_HINT,
       },
-      new_string = {
+      {
+        name = "new_string",
         type = "string",
         description = "Replacement string",
         required = true,
         alias = "new",
         hint = SEVERAL_EDITS_HINT,
       },
-      replace_all = {
-        type = "boolean",
-        description = "Replace all occurrences (default false)",
-      },
+      { name = "replace_all", type = "boolean", description = "Replace all occurrences (default false)" },
     },
   },
 
@@ -302,11 +305,12 @@ maki.api.register_tool({
   end),
 
   handler = function(input)
-    local approximate = false
+    local approximate, times = false, nil
     local result, err = apply_edit(input.path, function(content)
-      local replaced, replace_err, inexact =
+      local replaced, replace_err, inexact, count =
         fuzzy_replace.replace(content, input.old_string, input.new_string, input.replace_all or false)
       approximate = inexact and true or false
+      times = count
       return replaced, replace_err
     end)
     if not result then
@@ -315,7 +319,8 @@ maki.api.register_tool({
 
     return diff_result(
       result,
-      "edited " .. shorten_path(result.path) .. drift_suffix(approximate and { "old_string" } or {})
+      "edited " .. shorten_path(result.path) .. drift_suffix(approximate and { "old_string" } or {}),
+      { { old = input.old_string, new = input.new_string, times = times } }
     )
   end,
 })
@@ -333,33 +338,24 @@ register_tool_if(opts.multiedit, {
   schema = {
     type = "object",
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      edits = {
+      {
+        name = "edits",
         type = "array",
         description = "Array of edit operations to apply sequentially",
         required = true,
         items = {
           type = "object",
           properties = {
-            old_string = {
-              type = "string",
-              description = "Exact string to find",
-              required = true,
-            },
-            new_string = {
-              type = "string",
-              description = "Replacement string",
-              required = true,
-            },
-            replace_all = {
-              type = "boolean",
-              description = "Replace all occurrences (default false)",
-            },
+            { name = "old_string", type = "string", description = "Exact string to find", required = true },
+            { name = "new_string", type = "string", description = "Replacement string", required = true },
+            { name = "replace_all", type = "boolean", description = "Replace all occurrences (default false)" },
           },
         },
       },
@@ -381,10 +377,10 @@ register_tool_if(opts.multiedit, {
       return { llm_output = "provide at least one edit", is_error = true }
     end
 
-    local drifted = {}
+    local drifted, blocks = {}, {}
     local result, err = apply_edit(input.path, function(content)
       for i, edit in ipairs(edits) do
-        local replaced, replace_err, inexact =
+        local replaced, replace_err, inexact, count =
           fuzzy_replace.replace(content, edit.old_string, edit.new_string, edit.replace_all or false)
         if replace_err then
           return nil, string.format("edits[%d] (old_string %q): %s", i - 1, snippet(edit.old_string), replace_err)
@@ -392,6 +388,7 @@ register_tool_if(opts.multiedit, {
         if inexact then
           drifted[#drifted + 1] = string.format("edits[%d]", i - 1)
         end
+        blocks[i] = { old = edit.old_string, new = edit.new_string, times = count }
         content = replaced
       end
       return content
@@ -404,7 +401,8 @@ register_tool_if(opts.multiedit, {
     local s = n == 1 and "" or "s"
     return diff_result(
       result,
-      string.format("applied %d edit%s to %s", n, s, shorten_path(result.path)) .. drift_suffix(drifted)
+      string.format("applied %d edit%s to %s", n, s, shorten_path(result.path)) .. drift_suffix(drifted),
+      blocks
     )
   end,
 })
@@ -421,32 +419,22 @@ register_tool_if(opts.edit_lines, {
   schema = {
     type = "object",
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      start = {
-        type = "integer",
-        description = "First line (1-indexed)",
-        required = true,
-      },
-      ["end"] = {
-        type = "integer",
-        description = "Last line, inclusive",
-        required = true,
-      },
-      expect = {
+      { name = "start", type = "integer", description = "First line (1-indexed)", required = true },
+      { name = "end", type = "integer", description = "Last line, inclusive", required = true },
+      {
+        name = "expect",
         type = "string",
         description = "Current text of line `start`, indentation optional",
         required = true,
       },
-      new_string = {
-        type = "string",
-        description = "Replacement text",
-        required = true,
-      },
+      { name = "new_string", type = "string", description = "Replacement text", required = true },
     },
   },
 
@@ -480,22 +468,20 @@ register_tool_if(opts.insert_lines, {
   schema = {
     type = "object",
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      line = {
+      {
+        name = "line",
         type = "integer",
         description = "Line number to insert after (1-indexed). Use 0 to insert at the top.",
         required = true,
       },
-      new_string = {
-        type = "string",
-        description = "Text to insert",
-        required = true,
-      },
+      { name = "new_string", type = "string", description = "Text to insert", required = true },
     },
   },
 

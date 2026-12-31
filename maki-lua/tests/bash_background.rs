@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 //! The bundled bash plugin moved to the background through the runtime's hook
 //! path: the receipt, the output log, the bounded tail and the timeout option.
@@ -225,7 +226,7 @@ impl Run {
     }
 
     fn request_move(&self) -> MoveOutcome {
-        request_move(&self.handle, &self.call_id)
+        request_move(&self.handle, self.session, &self.call_id)
     }
 
     fn move_to_background(&self) -> String {
@@ -518,7 +519,11 @@ fn a_bash_in_a_moved_batch_logs_the_output_it_prints_after_the_move() {
     poll_until("the batch never moved", || {
         (run.request_move() == MoveOutcome::Moved).then_some(())
     });
-    run.reply().expect("a receipt is a success");
+    let receipt = run.reply().expect("a receipt is a success");
+    assert!(
+        receipt.contains(&format!("- {BASH_TOOL}: echo before; ")),
+        "a call without a description is named by its command: {receipt}"
+    );
 
     run.release();
     let notice = run.final_notice();
@@ -572,7 +577,8 @@ fn a_timeout_moves_the_command_when_background_on_timeout_is_set() {
 /// alone.
 #[test]
 fn the_timeout_annotates_the_header_and_stays_out_of_the_summary() {
-    let input = json!({ "command": "true", "description": DESCRIPTION, "timeout": TIMEOUT_SECS });
+    const COMMAND: &str = "true";
+    let input = json!({ "command": COMMAND, "description": DESCRIPTION, "timeout": TIMEOUT_SECS });
     let mut run = Run::launch(json!({}), BASH_TOOL, input, Gate::closed());
 
     let start = poll_until("bash never started", || {
@@ -583,6 +589,7 @@ fn the_timeout_annotates_the_header_and_stays_out_of_the_summary() {
     });
 
     assert_eq!(start.summary, DESCRIPTION);
+    assert_eq!(start.compact_header.as_deref(), Some(COMMAND));
     assert_eq!(start.annotation, Some(format!("{TIMEOUT_SECS}s timeout")));
 }
 
@@ -597,7 +604,7 @@ fn the_view_ends_on_the_line_the_final_reply_ends_on(stop: bool) {
     run.move_to_background();
 
     if stop {
-        run.handle.cancel_plugin_session(&run.call_id);
+        run.handle.cancel_plugin_session(run.session, &run.call_id);
     } else {
         run.release();
     }

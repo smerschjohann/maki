@@ -1,4 +1,4 @@
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 local helpers = require("tests.helpers")
 local case = th.case
 local idx = helpers.idx
@@ -65,4 +65,31 @@ public struct Vector3 : IEquatable<Vector3>
     "public record Point",
     "public struct Vector3",
   })
+end)
+
+case("csharp_generics_modifiers_and_alias_imports", function()
+  local src = [==[
+using static System.Math;
+using Staff = Company.Employee;
+
+[Serializable]
+public sealed class Cache<TKey, TValue> : IDisposable
+{
+    public const int Max = 3;
+    private readonly int _hits, _misses = 2;
+    public required string Name { get; set; }
+    public T Get<T>(TKey key) { return default; }
+}
+]==]
+  local out = idx(src, "c_sharp")
+  has(out, {
+    "System.Math",
+    "Company.Employee",
+    "[Serializable] public sealed class Cache<TKey, TValue> : IDisposable [4-11]",
+    "public const int Max [7]",
+    "private readonly int _hits, _misses [8]",
+    "public required string Name [9]",
+    "public T Get<T>(TKey key) [10]",
+  })
+  helpers.lacks(out, { "static System", "Staff" })
 end)

@@ -185,6 +185,7 @@ impl ToolFilter {
 /// produced it. A run context carries the pair, never a loose array, so the
 /// names dispatch offers in-process (`tool_dispatch::callable`, and through it
 /// the `code_execution` sandbox) cannot drift from what the model was shown.
+/// Only a fork lists more than it may run, see [`Self::with_callable`].
 #[derive(Clone)]
 pub struct RequestTools {
     definitions: Value,
@@ -275,6 +276,15 @@ impl RequestTools {
         }
     }
 
+    /// For a fork, which sends its origin's whole array to share the prompt
+    /// cache. Only `callable` runs, and dispatch refuses the other names.
+    pub fn with_callable(definitions: Value, callable: Vec<String>) -> Self {
+        Self {
+            definitions,
+            filter: Arc::new(ToolFilter::Only(callable)),
+        }
+    }
+
     pub fn definitions(&self) -> &Value {
         &self.definitions
     }
@@ -301,15 +311,10 @@ pub fn is_tool_enabled(disabled_tools: &[String], name: &str) -> bool {
 }
 
 pub const BASH_TOOL_NAME: &str = "bash";
-pub const CODE_EXECUTION_TOOL_NAME: &str = "code_execution";
-pub const EDIT_TOOL_NAME: &str = "edit";
-pub const GLOB_TOOL_NAME: &str = "glob";
 pub const GREP_TOOL_NAME: &str = "grep";
-pub const MULTIEDIT_TOOL_NAME: &str = "multiedit";
 pub const QUESTION_TOOL_NAME: &str = "question";
 pub const READ_TOOL_NAME: &str = "read";
 pub const TASK_TOOL_NAME: &str = "task";
-pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
 
@@ -728,7 +733,11 @@ pub fn cli_tool_ctx() -> ToolContext {
 pub mod test_support {
     use std::borrow::Cow;
     #[cfg(test)]
+    use std::fs;
+    #[cfg(test)]
     use std::io::Write;
+    #[cfg(test)]
+    use std::time::{Duration, SystemTime};
 
     use arc_swap::ArcSwap;
     use maki_providers::Timeouts;
@@ -738,7 +747,11 @@ pub mod test_support {
     use crate::live_session::AgentSeed;
     use crate::{Envelope, EventSender, ModelSlot, ToolOutput};
 
-    use super::*;
+    use super::{
+        AgentConfig, AgentMode, Arc, CancelToken, DescriptionContext, FileAccess, LazyLock, Path,
+        PermissionManager, ProjectConfig, SessionRef, ToolAudience, ToolContext, ToolOutputLines,
+        ToolOutputMode, ToolRegistry, Value, interpreter_ctx, registry,
+    };
 
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
 
@@ -907,20 +920,10 @@ pub mod test_support {
         mode: &AgentMode,
         permissions: Arc<PermissionManager>,
     ) -> ToolContext {
-        let (tx, _rx) = unbounded_channel::<Envelope>();
-        let event_tx = EventSender::new(tx, 0);
-        let mut ctx = interpreter_ctx(
-            mode,
-            &event_tx,
-            CancelToken::none(),
+        ToolContext {
             permissions,
-            FileAccess::fresh(),
-            None,
-            Arc::new(ToolRegistry::new()),
-        );
-        ctx.tool_use_id = None;
-        ctx.output_mode = ToolOutputMode::Compact;
-        ctx
+            ..stub_ctx(mode)
+        }
     }
 
     /// Plays someone else's edit. It pushes the mtime ahead as well, because

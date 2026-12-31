@@ -134,10 +134,7 @@ fn notify(
     level: Option<String>,
     opts: Option<Table>,
 ) -> LuaResult<()> {
-    let title = match &opts {
-        Some(t) => t.opt::<String>("title")?,
-        None => None,
-    };
+    let title: Option<String> = opts.as_ref().opt("title")?;
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
         let (_, key) = slot.0.as_ref()?;
         lua.registry_value::<Function>(key).ok()
@@ -174,7 +171,7 @@ fn notify(
 /// @param handler function|nil Handler `function(msg, level?, opts?)`, or nil.
 /// @return
 /// @example
-/// local Toast = require("maki.toast")
+/// local Toast = require("@maki/toast")
 /// maki.set_notify_handler(function(msg, level, opts)
 ///   Toast.show(msg, { title = opts and opts.title, level = level })
 /// end)

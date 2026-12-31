@@ -1,4 +1,4 @@
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 local helpers = require("tests.helpers")
 local case = th.case
 local idx = helpers.idx
@@ -37,4 +37,18 @@ end
     "M.helper(x)",
     "M:method(self, val)",
   })
+end)
+
+case("lua_required_constant_is_an_import_unless_indexed", function()
+  local src = [==[
+local LPEG = require("lpeg")
+local NOT_FOUND = require("constants").NOT_FOUND
+local LOADER = require(loader_name)
+]==]
+  local out = idx(src, "lua_lang")
+  has(
+    out,
+    { "imports: [1]", "lpeg", 'NOT_FOUND = require("constants").NOT_FOUND [2]', "LOADER = require(loader_name) [3]" }
+  )
+  helpers.lacks(out, { "LPEG" })
 end)

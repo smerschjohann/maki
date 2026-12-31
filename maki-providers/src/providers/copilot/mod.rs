@@ -24,6 +24,7 @@ use crate::{
     AgentError, Effort, EffortDialect, Message, ProviderEvent, RequestOptions, StreamResponse,
     ThinkingConfig, dialect,
 };
+use maki_config::ThinkingDisplay;
 use maki_config::providers::Protocol;
 
 pub mod auth;
@@ -32,7 +33,6 @@ pub(crate) const SLUG: &str = "copilot";
 const DISPLAY_NAME: &str = "Copilot";
 const ENV_VAR: &str = "GH_COPILOT_TOKEN";
 const DEFAULT_API_ENDPOINT: &str = "https://api.githubcopilot.com";
-const DEFAULT_MODEL: &str = "copilot/gpt-5.6-terra";
 const LOGIN_URL: &str = "https://github.com/settings/copilot";
 /// Prose, not a value: the real endpoint is discovered over GraphQL.
 const DOC_API_URL: &str =
@@ -65,7 +65,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     login: Some(LoginConfig {
         protocol: Protocol::Openai,
         default_base_url: DEFAULT_API_ENDPOINT,
-        default_model: DEFAULT_MODEL,
+        default_model: None,
         plans: None,
         login_url: Some(LOGIN_URL),
         needs_url: false,
@@ -224,13 +224,7 @@ impl Copilot {
         let request = auth
             .listing
             .finish(self.client.get(format!("{}{MODELS_PATH}", auth.endpoint)))?;
-        let body_text = super::send_request(&self.client, request, |response| async move {
-            if !response.status().is_success() {
-                return Err(AgentError::from_response(response).await);
-            }
-            Ok(response.text().await?)
-        })
-        .await?;
+        let body_text = success_text(&self.client, request).await?;
 
         let body: CopilotModelsResponse = serde_json::from_str(&body_text)?;
         let mut models = body
@@ -327,6 +321,7 @@ impl Copilot {
             event_tx,
             &auth.turn,
             self.stream_timeout,
+            false,
         )
         .await
     }
@@ -349,7 +344,7 @@ impl Copilot {
             &[("anthropic-version", super::anthropic::API_VERSION)],
         )?;
         super::ok_sse(&self.client, request, self.stream_timeout, |body| {
-            super::anthropic::parse_sse(body, event_tx)
+            super::anthropic::parse_sse(body, event_tx, ThinkingDisplay::Summarized)
         })
         .await
     }
@@ -503,8 +498,7 @@ impl CopilotModel {
                 .model_picker_category
                 .and_then(CopilotModelCategory::tier),
             provider_info: Some(Arc::new(reasoning)),
-            extra: None,
-            effort: None,
+            ..Default::default()
         }
     }
 
@@ -704,6 +698,16 @@ async fn discover_api_endpoint(client: &Client, token: &str, graphql_url: &str) 
     }
 }
 
+async fn success_text(client: &Client, request: Request) -> Result<String, AgentError> {
+    super::send_request(client, request, |response| async move {
+        if !response.status().is_success() {
+            return Err(AgentError::from_response(response).await);
+        }
+        Ok(response.text().await?)
+    })
+    .await
+}
+
 async fn try_discover_api_endpoint(
     client: &Client,
     token: &str,
@@ -716,13 +720,7 @@ async fn try_discover_api_endpoint(
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&body)?)
         .build()?;
-    let body_text = super::send_request(client, request, |response| async move {
-        if !response.status().is_success() {
-            return Err(AgentError::from_response(response).await);
-        }
-        Ok(response.text().await?)
-    })
-    .await?;
+    let body_text = success_text(client, request).await?;
 
     let parsed: GraphQlResponse = serde_json::from_str(&body_text)?;
     parsed
@@ -766,14 +764,11 @@ fn copilot_auth_from_resolved(auth: &super::ResolvedAuth) -> Result<CopilotAuth,
         .ok_or_else(|| AgentError::Config {
             message: "dynamic Copilot provider missing Bearer authorization header".into(),
         })?;
-
-    Ok(CopilotAuth {
-        token,
-        endpoint: auth
-            .base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_API_ENDPOINT.into()),
-    })
+    let endpoint = auth
+        .base_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_API_ENDPOINT.into());
+    Ok(CopilotAuth { token, endpoint })
 }
 
 fn messages_body(
@@ -788,8 +783,15 @@ fn messages_body(
         text: system,
         cache_control: Some(shared::EPHEMERAL),
     }];
-    let mut body =
-        shared::build_request_body_with_system(model, messages, &system, tools, thinking, None);
+    let mut body = shared::build_request_body_with_system(
+        model,
+        messages,
+        &system,
+        tools,
+        thinking,
+        ThinkingDisplay::Summarized,
+        None,
+    );
     body["model"] = json!(model.id);
     body["stream"] = json!(true);
     body
@@ -885,10 +887,12 @@ mod tests {
     use std::collections::BTreeMap;
     use std::env;
 
+    use maki_config::ModelPolicy;
     use maki_config::providers::{ProviderDef, ProvidersConfig};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::provider::login_model;
     use crate::spec::ProviderRegistry;
     use crate::test_support::{Canned, Requests, isolated_home, serve};
     use crate::{ContentBlock, Role, TokenUsage};
@@ -995,6 +999,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_asks_for_the_listing_and_falls_back_to_the_curated_default() {
+        let (_home, _copilot, requests) = tunneled_copilot();
+        let curated = ProviderRegistry::find_default_for_tier(SLUG, ModelTier::Medium).unwrap();
+
+        let spec = login_model(SLUG, &ModelPolicy::default()).await.unwrap();
+
+        assert_eq!(discoveries(&requests), 1);
+        assert_eq!(spec, format!("{SLUG}/{}", curated.prefixes[0]));
+    }
+
+    #[tokio::test]
     async fn broken_config_headers_fail_before_discovery() {
         let (_home, copilot, requests) = tunneled_copilot();
         let mut config = ProvidersConfig::default();
@@ -1028,6 +1043,7 @@ mod tests {
             &tx,
             &resolved,
             Duration::from_secs(1),
+            false,
         )
         .await;
 
@@ -1145,16 +1161,9 @@ mod tests {
     }
 
     #[test_case(ModelTier::Weak, "gpt-5.6-luna"; "weak defaults to luna")]
-    #[test_case(ModelTier::Medium, "gpt-5.6-terra"; "medium defaults to terra")]
-    #[test_case(ModelTier::Strong, "claude-opus-5"; "strong defaults to opus")]
-    fn manifest_has_exactly_one_default_per_tier(tier: ModelTier, expected_prefix: &str) {
-        let defaults: Vec<_> = SPEC
-            .models()
-            .iter()
-            .filter(|entry| entry.default && entry.tier == tier)
-            .collect();
-        assert_eq!(defaults.len(), 1);
-        assert_eq!(defaults[0].prefixes[0], expected_prefix);
+    #[test_case(ModelTier::Medium, "gpt-6.1-terra"; "medium defaults to terra")]
+    #[test_case(ModelTier::Strong, "claude-opus-5.6"; "strong defaults to opus")]
+    fn manifest_tier_default(tier: ModelTier, expected_prefix: &str) {
         assert_eq!(
             ProviderRegistry::find_default_for_tier("copilot", tier)
                 .unwrap()
@@ -1164,7 +1173,7 @@ mod tests {
     }
 
     #[test_case("copilot/gpt-5.6-luna", 1_000_000, 1_000_000, 0.20 + 1.20; "luna default rates")]
-    #[test_case("copilot/gpt-5.4-mini", 100_000, 100_000, 0.075 + 0.45; "gpt-5.4-mini beats gpt-5.4 prefix")]
+    #[test_case("copilot/claude-opus-5.5", 100_000, 100_000, 0.40 + 2.00; "opus 5.5 beats opus 5 prefix")]
     #[test_case("copilot/claude-opus-4.8-fast", 100_000, 100_000, 1.00 + 5.00; "opus 4.8 fast beats opus prefix")]
     fn manifest_models_report_cost(spec: &str, input: u64, output: u64, expected: f64) {
         let usage = TokenUsage {
@@ -1302,6 +1311,7 @@ mod tests {
                     thinking: "gpt reasoning summary".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text { text: REPLY.into() },
             ],

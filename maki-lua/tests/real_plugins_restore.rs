@@ -2,6 +2,8 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+#![allow(clippy::disallowed_methods)]
+
 use std::env::current_dir;
 use std::iter;
 use std::path::Path;
@@ -11,7 +13,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{AgentEvent, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
-use maki_lua::test_support::{fire_autocmd, runtime};
+use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{PluginHost, RestoreReason, Split, UiAction, WinCommand};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
@@ -23,6 +25,10 @@ const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
 /// The bash restore cases all run `echo`, and their output `hi` does not contain it.
 const COMMAND_WORD: &str = "echo";
+/// Wider than the terminal, but short: highlighting one long word is slow enough
+/// in a debug build to miss the restore deadline on CI.
+const LONG_COMMAND_COLS: usize = 500;
+const ANNOTATION: &str = "2m timeout";
 const BATCH_SRC: &str = include_str!("../../plugins/batch/init.lua");
 const TODO_SRC: &str = include_str!("../../plugins/todo_write/init.lua");
 const READ_SRC: &str = include_str!("../../plugins/read/init.lua");
@@ -81,9 +87,9 @@ const BATCH_INPUT_GREP_BASH: &str = r#"{ "tool_calls": [
 fn load_host() -> PluginHost {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("bash", BASH_SRC).unwrap();
-    host.load_source("grep", GREP_SRC).unwrap();
-    host.load_source("batch", BATCH_SRC).unwrap();
+    load_source_as_bundled(&host, "bash", BASH_SRC, BundledLoad::default()).unwrap();
+    load_source_as_bundled(&host, "grep", GREP_SRC, BundledLoad::default()).unwrap();
+    load_source_as_bundled(&host, "batch", BATCH_SRC, BundledLoad::default()).unwrap();
     host
 }
 
@@ -178,7 +184,7 @@ fn read_restore_keeps_nearby_comment_colors_with_large_context(ending: &str) {
     highlight_code(READ_LANG, &deep_source, "");
 
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source("read", READ_SRC).unwrap();
+    load_source_as_bundled(&host, "read", READ_SRC, BundledLoad::default()).unwrap();
     let render = |path: &Path, offset: usize| {
         let handle = host.event_handle();
         let (tx, mut rx) = unbounded_channel();
@@ -294,7 +300,7 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
     );
     let text = &collapsed.body;
     assert!(text.contains("grep> "), "grep child header: {text}");
-    assert!(text.contains("bash> "), "bash child header: {text}");
+    assert!(text.contains("bash>"), "bash child header: {text}");
     // grep's real view reformats `nr:` into gutter lines.
     assert!(text.contains(" 1 fn main() {}"), "grep gutter: {text}");
     assert!(
@@ -341,6 +347,53 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
         text.contains("hello-from-bash"),
         "bash child untouched: {text}"
     );
+}
+
+/// A moved batch cuts its children's bodies, and with them the command bash
+/// shows there, so the child's header has to name it until a click opens it.
+#[test_case(None, false, "● bash> echo hi" ; "folded_undescribed")]
+#[test_case(Some("print hi"), false, "● bash> echo hi" ; "folded_described")]
+#[test_case(Some("print hi"), true, "● bash> print hi" ; "opened_described")]
+fn a_bash_child_of_a_moved_batch_always_shows_its_command(
+    description: Option<&str>,
+    open: bool,
+    header: &str,
+) {
+    let host = load_host();
+    let input = json!({ "tool_calls": [
+        { "tool": "bash", "parameters": { "command": "echo hi", "description": description } }
+    ]});
+    let state = json!({ "moved": true, "children": [
+        { "tool": "bash", "status": "success", "output": "hi", "open": open }
+    ]});
+    let r = restore(&host, "batch", input, "whatever", Some(state), Vec::new());
+    assert_eq!(r.body.lines().next(), Some(header), "{}", r.body);
+    assert_eq!(r.body.matches(COMMAND_WORD).count(), 1, "{}", r.body);
+}
+
+/// The rule between two children is as wide as a row may get.
+#[test]
+fn a_long_command_is_cut_to_leave_room_for_the_annotation() {
+    let host = load_host();
+    let call =
+        json!({ "tool": "bash", "parameters": { "command": "x".repeat(LONG_COMMAND_COLS) } });
+    let child = json!({
+        "tool": "bash", "status": "success", "output": "hi", "annotation": ANNOTATION
+    });
+    let r = restore(
+        &host,
+        "batch",
+        json!({ "tool_calls": [call, call] }),
+        "whatever",
+        Some(json!({ "moved": true, "children": [child, child] })),
+        Vec::new(),
+    );
+    let lines: Vec<&str> = r.body.lines().collect();
+    let [row, rule, _] = lines.as_slice() else {
+        panic!("one line per child and a rule: {}", r.body);
+    };
+    assert!(row.ends_with(&format!("x… ({ANNOTATION})")), "{row}");
+    assert_eq!(row.chars().count(), rule.chars().count());
 }
 
 /// Header fn that yields (e.g. highlight) must work, not fall back.
@@ -555,6 +608,32 @@ fn failed_call_restores_without_a_body(tool: &str) {
     assert!(r.header.starts_with(MISSING_PATH), "header: {}", r.header);
 }
 
+const TASK_TOOL: &str = "task";
+const TASK_FAILURE: &str = "sub-agent error: overloaded";
+const TASK_RESUME_HINT: &str = "After the problem clears, call task with {\"resume\":\"s1\"}.";
+const TASK_FOREGROUND_NOTE: &str =
+    "[Could not start in the background (no runtime). Ran in the foreground.]";
+
+/// The host draws a failed reply again under a body that lacks its last line.
+/// A task's body leaves out the notes meant for the model, so a reply that
+/// ends on the hint, as older builds wrote it, gets no body and the host
+/// draws it once.
+#[test_case(&format!("{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "hint_first_restores_the_reason")]
+#[test_case(&format!("{TASK_FOREGROUND_NOTE}\n\n{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "a_foreground_note_is_no_reason")]
+#[test_case(&format!("{TASK_FAILURE}\n\n{TASK_RESUME_HINT}"), "" ; "hint_last_is_left_to_the_host")]
+fn failed_task_restores_without_its_resume_hint(output: &str, body: &str) {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let mut item = restore_item(
+        TASK_TOOL,
+        json!({ "description": "audit", "prompt": "audit it" }),
+        output,
+        None,
+        Vec::new(),
+    );
+    item.is_error = true;
+    assert_eq!(run_restore(&host, item).body, body);
+}
+
 /// The panel shows the live list, so a call's list stays folded under its
 /// header in the chat. Each recorded click on the row flips it, and restore
 /// replays them, so it builds the list from the input alone and a failed call
@@ -564,7 +643,7 @@ fn failed_call_restores_without_a_body(tool: &str) {
 #[test_case(vec![0, 1] => false ; "second_click_folds")]
 fn todo_write_restore_shows_the_list_once_clicked(clicks: Vec<usize>) -> bool {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     let item = in_subagent_load(restore_item(TODO_TOOL, input, "", None, clicks));
 
@@ -575,7 +654,7 @@ fn todo_write_restore_shows_the_list_once_clicked(clicks: Vec<usize>) -> bool {
 fn todo_write_live_call_starts_folded() {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
 
     let live = exec_live(&host, &reg, TODO_TOOL, input);
@@ -593,7 +672,7 @@ fn todo_write_live_call_starts_folded() {
 fn todo_write_live_call_reports_the_result(input: Value, expected: &str) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
 
     assert_eq!(exec_live(&host, &reg, TODO_TOOL, input).output, expected);
 }
@@ -603,7 +682,7 @@ fn todo_write_live_call_reports_the_result(input: Value, expected: &str) {
 fn todo_write_toggle_action_hides_a_shown_panel() {
     let reg = Arc::new(ToolRegistry::new());
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
     ctx.session_id = Some(session_ref());
@@ -641,13 +720,138 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
     );
 }
 
+/// A turn ending does not retire the list by itself. The list is cleared only
+/// when the turn ended normally and nothing is left to do on it. Anything else
+/// keeps the panel up.
+#[test_case("finished", json!([{ "content": TODO_ITEM, "status": "completed" }]), true ; "finished_all_done")]
+#[test_case("finished", json!([
+    { "content": TODO_ITEM, "status": "completed" },
+    { "content": "second", "status": "cancelled" },
+]), true ; "finished_no_open_items")]
+#[test_case("finished", json!([{ "content": TODO_ITEM, "status": "in_progress" }]), false ; "finished_in_progress")]
+#[test_case("cancelled", json!([{ "content": TODO_ITEM, "status": "completed" }]), false ; "cancelled")]
+#[test_case("max_tokens", json!([{ "content": TODO_ITEM, "status": "completed" }]), false ; "max_tokens")]
+fn todo_turn_end_retires_only_finished_lists(reason: &str, todos: Value, expected_cleared: bool) {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
+    let input = json!({ "todos": todos });
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.session_id = Some(session_ref());
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+    runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
+
+    let sid = session_ref().id().to_string();
+    let focus = json!({ "session_id": sid, "id": maki_agent::tools::MAIN_TASK_ID });
+    fire_autocmd(&host.event_handle(), "TaskFocusChanged", focus.clone());
+    host.load_source("barrier", "").unwrap();
+
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let mut cmd_rx = loop {
+        match ui.try_recv() {
+            Ok(UiAction::OpenWin { config, cmd_rx, .. }) if config.split == Split::Panel => {
+                break cmd_rx;
+            }
+            Ok(_) => {}
+            Err(_) => panic!("no todo panel was opened"),
+        }
+    };
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TurnEnd",
+        json!({ "session_id": sid, "reason": reason }),
+    );
+    host.load_source("barrier", "").unwrap();
+    fire_autocmd(&host.event_handle(), "TaskFocusChanged", focus);
+    host.load_source("barrier", "").unwrap();
+
+    let last_visible = iter::from_fn(|| cmd_rx.try_recv().ok())
+        .filter(|cmd| matches!(cmd, WinCommand::SetVisible(_)))
+        .last();
+    if expected_cleared {
+        assert!(
+            matches!(last_visible, Some(WinCommand::SetVisible(false))),
+            "the finished list was not retired, the panel was left shown",
+        );
+    } else {
+        assert!(
+            matches!(last_visible, Some(WinCommand::SetVisible(true))),
+            "the list did not survive the turn end, the panel was left hidden",
+        );
+    }
+}
+
+/// A finished list must be retired even when another chat is on screen, or it
+/// pops back up on the next tab switch. Ending the turn on a subagent's chat
+/// still sweeps the main list.
+#[test]
+fn todo_turn_end_sweeps_lists_of_other_chats() {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+    let sid = session_ref().id().to_string();
+
+    let mut main_ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    main_ctx.session_id = Some(session_ref());
+    let main_input = json!({ "todos": [{ "content": TODO_ITEM, "status": "completed" }] });
+    runtime().block_on(tool.parse(&main_input).unwrap().execute(&main_ctx));
+
+    let mut sub_ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    sub_ctx.session_id = Some(session_ref());
+    sub_ctx.task_id = Some(Arc::from("sub-1"));
+    let sub_input = json!({ "todos": [{ "content": "sub", "status": "in_progress" }] });
+    runtime().block_on(tool.parse(&sub_input).unwrap().execute(&sub_ctx));
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TaskFocusChanged",
+        json!({ "session_id": sid, "id": "sub-1" }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let mut cmd_rx = loop {
+        match ui.try_recv() {
+            Ok(UiAction::OpenWin { config, cmd_rx, .. }) if config.split == Split::Panel => {
+                break cmd_rx;
+            }
+            Ok(_) => {}
+            Err(_) => panic!("no todo panel was opened"),
+        }
+    };
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TurnEnd",
+        json!({ "session_id": sid, "reason": "finished" }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TaskFocusChanged",
+        json!({ "session_id": sid, "id": maki_agent::tools::MAIN_TASK_ID }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    let last_visible = iter::from_fn(|| cmd_rx.try_recv().ok())
+        .filter(|cmd| matches!(cmd, WinCommand::SetVisible(_)))
+        .last();
+    assert!(
+        matches!(last_visible, Some(WinCommand::SetVisible(false))),
+        "a finished list in another chat was not swept, it popped back up",
+    );
+}
+
 /// A session load replays a transcript, so its restores run with the panel
 /// closed. Refilling per-session state here would pop the panel open on the
 /// next focus change, resurrecting a list the turn already finished.
 #[test]
 fn todo_load_restore_leaves_the_panel_closed() {
     let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     run_restore(
         &host,
@@ -678,7 +882,7 @@ fn todo_load_restore_leaves_the_panel_closed() {
 fn todo_panel_opens_in_the_tab_of_each_writing_session() {
     let reg = Arc::new(ToolRegistry::new());
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let sessions = [MakiId::generate(), MakiId::generate()];
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     let tool = &reg.get(TODO_TOOL).unwrap().tool;
@@ -724,7 +928,7 @@ maki.api.register_tool({
 fn batch_child_restore_sees_the_chat_and_reason() {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("which_task", WHICH_TASK_SRC).unwrap();
-    host.load_source("batch", BATCH_SRC).unwrap();
+    load_source_as_bundled(&host, "batch", BATCH_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "tool_calls": [{ "tool": "which_task", "parameters": {} }] });
     let state =
         json!({ "children": [{ "tool": "which_task", "status": "success", "output": "" }] });
